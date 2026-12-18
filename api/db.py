@@ -22,7 +22,8 @@ def transaction():
     else:
         if os.getenv("RENDER") or os.getenv("REQUIRE_POSTGRES"):
             raise RuntimeError("Set DATABASE_URL to a persistent PostgreSQL database.")
-        conn = sqlite3.connect(os.getenv("LOCAL_DB", "turnwise.sqlite"), timeout=5)
+        conn = sqlite3.connect(os.getenv("LOCAL_DB", "turnwise.sqlite"), timeout=12)
+        conn.execute("PRAGMA foreign_keys=ON")
     try:
 
         def execute(query, params=()):
@@ -41,12 +42,19 @@ def transaction():
 
 def init():
     with transaction() as sql:
+        if not postgres():
+            # Local rehearsals use concurrent readers while one turn commits.
+            sql("PRAGMA journal_mode=WAL").fetchone()
         sql(
             "CREATE TABLE IF NOT EXISTS quota (bucket TEXT PRIMARY KEY, used INTEGER NOT NULL)"
         )
         sql("""CREATE TABLE IF NOT EXISTS screens (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, created BIGINT NOT NULL,
                 version INTEGER NOT NULL, document TEXT NOT NULL)""")
+        sql("""CREATE TABLE IF NOT EXISTS evidence_checks (
+            screen_id TEXT REFERENCES screens(id) ON DELETE CASCADE,
+            turn_uid TEXT NOT NULL, lease BIGINT NOT NULL, result TEXT,
+            PRIMARY KEY(screen_id,turn_uid))""")
         sql("CREATE INDEX IF NOT EXISTS by_owner ON screens(owner, created)")
         sql("DELETE FROM screens WHERE created < ?", (int(time.time()) - 604800,))
 
@@ -114,3 +122,44 @@ def reserve(name, amount, maximum):
             (bucket, amount, maximum),
         )
         return result.rowcount == 1
+
+
+def claim(sid, uid, lease):
+    """Only one worker can claim a pending audit. An expired lease can be recovered."""
+    with transaction() as sql:
+        result = sql(
+            """INSERT INTO evidence_checks(screen_id,turn_uid,lease)
+        SELECT id,?,? FROM screens WHERE id=?
+        ON CONFLICT(screen_id,turn_uid) DO UPDATE SET lease=excluded.lease
+        WHERE evidence_checks.result IS NULL AND evidence_checks.lease < ?""",
+            (uid, lease, sid, lease - 30),
+        )
+        return result.rowcount == 1
+
+
+def checked(sid, uid, lease, audit):
+    with transaction() as sql:
+        sql(
+            """UPDATE evidence_checks SET result=? WHERE screen_id=? AND turn_uid=? AND lease=?""",
+            (json.dumps(audit), sid, uid, lease),
+        )
+
+
+def checks(owner):
+    with transaction() as sql:
+        rows = sql(
+            """SELECT c.screen_id,c.turn_uid,c.result FROM evidence_checks c
+                    JOIN screens s ON s.id=c.screen_id WHERE s.owner=? AND c.result IS NOT NULL""",
+            (owner,),
+        ).fetchall()
+    return {(sid, uid): json.loads(result) for sid, uid, result in rows}
+
+
+def usage():
+    suffix = str(int(time.time()) // 86400)
+    with transaction() as sql:
+        rows = sql(
+            "SELECT bucket,used FROM quota WHERE bucket IN (?,?,?)",
+            tuple(name + ":" + suffix for name in ("model", "listen", "speech")),
+        ).fetchall()
+    return {k.split(":")[0]: v for k, v in rows}

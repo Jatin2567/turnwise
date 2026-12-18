@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import time
@@ -11,6 +12,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import (
+    BackgroundTasks,
     Depends,
     FastAPI,
     Header,
@@ -19,6 +21,7 @@ from fastapi import (
     Response,
     WebSocket,
 )
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool as worker
@@ -47,6 +50,7 @@ async def lifespan(app):
     await asyncio.gather(task, return_exceptions=True)
 
 
+log = logging.getLogger(__name__)
 app = FastAPI(title="Turnwise", lifespan=lifespan, docs_url=None, redoc_url=None)
 hits = defaultdict(deque)
 
@@ -91,6 +95,9 @@ def workspace(authorization: str = Header(default="")):
     return digest(authorization[7:])
 
 
+workspace_auth = Depends(workspace)
+
+
 class Clean(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
@@ -117,6 +124,8 @@ class Entry(Clean):
 
 class Reply(Clean):
     seq: int = Field(ge=0, le=10)
+    response_ms: int | None = Field(default=None, ge=0, le=120000)
+    interruption_ms: int | None = Field(default=None, ge=0, le=120000)
     uid: str = Field(min_length=8, max_length=100)
     answer: str = Field(min_length=1, max_length=4500)
     method: Literal["keyboard", "browser", "gnani"]
@@ -140,7 +149,57 @@ def phase(s):
     return "Completed" if ended(s) else "In progress" if s["start"] else "Invited"
 
 
-def report(s):
+audit_slots = asyncio.Semaphore(3)
+
+
+async def audit_turn(s, index):
+    """Check the committed answer separately from the path that plays the next question."""
+    uid = s["turns"][index]["uid"]
+    async with audit_slots:
+        lease = now()
+        if not await worker(db.claim, s["id"], uid, lease):
+            return
+        try:
+            if not voice.key() or not await worker(db.reserve, "model", 1, 180):
+                result = {
+                    "status": "unavailable",
+                    "reason": "Review manually. The model budget is unavailable.",
+                }
+            else:
+                result = await agent.crosscheck(s, index, voice.key())
+        except Exception as exc:  # noqa: BLE001 - fail closed on provider errors
+            log.warning("verification_unavailable type=%s", type(exc).__name__)
+            result = {
+                "status": "unavailable",
+                "reason": "The second check could not complete. Review manually.",
+            }
+        await worker(db.checked, s["id"], uid, lease, result)
+
+
+def report(s, checks=None, tasks=None):
+    from copy import deepcopy
+
+    original = s
+    s = deepcopy(s)
+    for i, t in enumerate(s["turns"]):
+        f = t["finding"]
+        if not t.get("requires_check"):
+            continue
+        audit = (checks or {}).get((s["id"], t["uid"]))
+        if audit is None:
+            audit = {
+                "status": "pending",
+                "reason": "A second evidence check is in progress.",
+            }
+            if tasks is not None:
+                tasks.add_task(audit_turn, original, i)
+        t["audit"] = audit
+        if audit["status"] != "confirmed":
+            t["finding"] = {
+                **agent.manual(audit["reason"]),
+                "quote": f["quote"],
+                "source": "Manual review",
+            }
     return {
         **{k: v for k, v in s.items() if k not in ("device", "seal", "invite")},
         "phase": phase(s),
@@ -187,11 +246,13 @@ def health():
         "agent": "LangGraph" if agent.graph else "Local rehearsal",
         "gnani": bool(voice.key()),
         "checks": voice.status,
+        "last_timbre_transport": voice.transport,
+        "policy": agent.VERSION,
     }
 
 
 @app.post("/api/screens")
-def create(item: Setup, owner=Depends(workspace)):
+def create(item: Setup, owner=workspace_auth):
     limit("create", 40)
     if len(item.criteria) > item.minutes + 1:
         raise HTTPException(
@@ -221,24 +282,42 @@ def create(item: Setup, owner=Depends(workspace)):
 
 
 @app.get("/api/screens")
-def screens(owner=Depends(workspace)):
-    return [report(s) for s in db.recent(owner)]
+def screens(tasks: BackgroundTasks, owner=workspace_auth):
+    snapshots = db.recent(owner)
+    audits = db.checks(owner)
+    return [report(s, audits, tasks) for s in snapshots]
+
+
+@app.get("/api/capacity")
+def capacity(owner=workspace_auth):
+    used = db.usage()
+    return {
+        name: max(0, cap - used.get(name, 0))
+        for name, cap in {"listen": 3600, "speech": 24000, "model": 180}.items()
+    }
 
 
 @app.delete("/api/screens/{sid}")
-def remove(sid: str, owner=Depends(workspace)):
+def remove(sid: str, owner=workspace_auth):
     db.delete(sid, owner)
     return {"deleted": True}
 
 
 @app.post("/api/screens/{sid}/review")
-def decide(sid: str, item: Review, owner=Depends(workspace)):
+def decide(sid: str, item: Review, owner=workspace_auth):
     s = db.fetch(sid, owner)
     if not ended(s) or len(s["reviews"]) >= 20:
         raise HTTPException(409, "Review unavailable.")
+    audits = db.checks(owner)
+    if any(
+        t.get("requires_check") and (sid, t["uid"]) not in audits for t in s["turns"]
+    ):
+        raise HTTPException(
+            409, "Evidence is still being checked. Refresh the report before deciding."
+        )
     s["reviews"].append({**item.model_dump(), "time": now()})
     db.save(s)
-    return report(s)
+    return report(s, db.checks(owner))
 
 
 @app.get("/api/room/{sid}/preview")
@@ -275,35 +354,45 @@ def start(sid: str, entry: Entry):
 
 
 @app.get("/api/room/{sid}")
-def resume(sid: str, device=Depends(workspace)):
+def resume(sid: str, device=workspace_auth):
     return view(authorized(sid, device))
 
 
 @app.post("/api/room/{sid}/reply")
-async def reply(sid: str, item: Reply, device=Depends(workspace)):
+async def reply(sid: str, item: Reply, tasks: BackgroundTasks, device=workspace_auth):
     s = await worker(authorized, sid, device)
     if ended(s) or any(t["uid"] == item.uid for t in s["turns"]):
         return view(s)
     if item.seq != len(s["turns"]):
         raise HTTPException(409, "This answer is for an earlier question.")
-    if agent.REPEAT.fullmatch(item.answer):
-        return {**view(s), "repeat": True}
     if item.method == "gnani" and not secrets.compare_digest(
         voice.proof(s, item.answer).encode(), item.signature.encode()
     ):
         raise HTTPException(422, "Unverified voice segment. Please repeat or use text.")
+    cmd = agent.command(item.answer)
+    if cmd:
+        result = {**view(s), "repeat": cmd == "repeat", "repair": cmd}
+        if cmd == "clarify":
+            result["prompt"] = agent.clarification(s)
+        return result
     idx = s["index"]
-    remaining = s["deadline"] - now()
+    received = now()
+    remaining = s["deadline"] - received
     begin = time.monotonic()
-    state = dict(
-        criterion=s["criteria"][idx],
-        question=s["prompt"],
-        answer=item.answer,
-        prior=s["turns"][-1]["answer"] if s["followup"] else "",
-        seconds=remaining,
-        left=len(s["criteria"]) - idx - 1,
-        followup=s["followup"],
-    )
+    state = {
+        "criterion": s["criteria"][idx],
+        "question": s["prompt"],
+        "answer": item.answer,
+        "prior": s["turns"][-1]["answer"] if s["followup"] else "",
+        "memory": [
+            {"topic": s["criteria"][t["topic"]]["name"], "answer": t["answer"][:400]}
+            for t in s["turns"][-4:]
+            if not agent.CONTROL.search(t["answer"])
+        ],
+        "seconds": remaining,
+        "left": len(s["criteria"]) - idx - 1,
+        "followup": s["followup"],
+    }
     key = voice.key()
     if key and not await worker(db.reserve, "model", 1, 180):
         key = ""
@@ -311,28 +400,35 @@ async def reply(sid: str, item: Reply, device=Depends(workspace)):
     elapsed = round(1000 * (time.monotonic() - begin))
     t = {
         **item.model_dump(exclude={"signature"}),
-        "at": now() - s["start"],
+        "at": received - s["start"],
+        "skipped": bool(agent.SKIP.fullmatch(item.answer)),
         "topic": idx,
         "question": s["prompt"],
         "followup": s["followup"],
         "agent_ms": elapsed,
         "finding": result["finding"],
+        "requires_check": result["finding"]["level"] != "unreviewed",
+        "route": result["reasoning"],
     }
     s["turns"].append(t)
-    if result["action"] == "probe" and s["deadline"] - now() >= 20:
+    if result["action"] == "probe" and s["deadline"] - now() >= 20 + 30 * state["left"]:
         s.update(followup=True, prompt=result["next_question"])
     elif idx + 1 < len(s["criteria"]) and s["deadline"] - now() >= 12:
+        if result["action"] == "probe":
+            t["route"] = "Time reserved for remaining topics"
         s.update(
             index=idx + 1, followup=False, prompt=s["criteria"][idx + 1]["question"]
         )
     else:
         s["end"] = min(now(), s["deadline"])
     await worker(db.save, s)
+    if t["requires_check"]:
+        tasks.add_task(audit_turn, s, len(s["turns"]) - 1)
     return view(s)
 
 
 @app.post("/api/room/{sid}/end")
-def finish(sid: str, device=Depends(workspace)):
+def finish(sid: str, device=workspace_auth):
     s = authorized(sid, device)
     if not ended(s):
         s["end"] = now()
@@ -341,17 +437,31 @@ def finish(sid: str, device=Depends(workspace)):
 
 
 @app.get("/api/room/{sid}/audio")
-async def audio(sid: str, seq: int, device=Depends(workspace)):
+async def audio(
+    sid: str,
+    seq: int,
+    streaming: bool = False,
+    clarify: bool = False,
+    device=workspace_auth,
+):
     s = await worker(authorized, sid, device, True)
     if not voice.key() or seq != len(s["turns"]):
         raise HTTPException(409, "No speech available")
     limit("tts:" + sid, 6)
-    if not await worker(db.reserve, "speech", len(s["prompt"]), 24000):
+    prompt = agent.clarification(s) if clarify else s["prompt"]
+    if not await worker(db.reserve, "speech", len(prompt), 24000):
         raise HTTPException(429, "Speech quota reached")
     try:
-        return Response(await voice.speak(s["prompt"]), media_type="audio/wav")
-    except Exception:
-        raise HTTPException(503, "Timbre unavailable")
+        if streaming:
+            return StreamingResponse(
+                voice.pcm_blocks(prompt),
+                media_type="application/octet-stream",
+                headers={"X-Accel-Buffering": "no"},
+            )
+        return Response(await voice.speak(prompt), media_type="audio/wav")
+    except Exception as exc:  # noqa: BLE001 - sanitize upstream failures
+        log.warning("speech_unavailable type=%s", type(exc).__name__)
+        raise HTTPException(503, "Timbre unavailable") from None
 
 
 @app.websocket("/api/listen/{sid}")
@@ -363,11 +473,15 @@ async def listen(ws: WebSocket, sid: str):
         if not voice.key() or auth["seq"] != len(s["turns"]):
             raise ValueError
         limit("stt:" + sid, 15)
-        seconds = min(90, s["deadline"] - now())
-        if seconds <= 0 or not await worker(db.reserve, "listen", seconds, 3600):
+        seconds = s["deadline"] - now()
+        if seconds <= 0 or not await worker(
+            db.reserve, "listen", min(seconds, 10), 3600
+        ):
             raise ValueError
-        await voice.stream(ws, s, seconds)
-    except Exception:
+        await voice.stream(ws, s, seconds, metered=True)
+    except Exception as exc:  # noqa: BLE001 - sanitize failures before closing the socket
+        if type(exc).__name__ != "WebSocketDisconnect":
+            log.warning("listener_closed type=%s", type(exc).__name__)
         with suppress(Exception):
             await ws.send_json({"type": "unavailable"})
     finally:
