@@ -16,7 +16,38 @@ export default function Architecture() {
           evaluates the technical evidence in each answer.
         </p>
         <section className="panel">
-          <h2>01 · Live conversation</h2>
+          <h2>01 · Building the interview</h2>
+          <div className="flow">
+            <div>
+              <b>Hiring brief</b>
+              <small>Role, level, focus and time</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>AI planner</b>
+              <small>One project · 2 to 5 topics</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>Review</b>
+              <small>Optional edits to the rubric</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>Invitation</b>
+              <small>Saved plan and question order</small>
+            </div>
+          </div>
+          <p>
+            The recruiter can preview the plan or generate it when creating a
+            link. A change to the brief clears the draft. The model receives the
+            job description during planning. The interview stores the resulting
+            criteria, role and level. If the planner fails, the recruiter sees a
+            labelled project template to review.
+          </p>
+        </section>
+        <section className="panel">
+          <h2>02 · Live conversation</h2>
           <div className="flow">
             <div>
               <b>Next.js client</b>
@@ -53,7 +84,7 @@ export default function Architecture() {
           </p>
         </section>
         <section className="panel">
-          <h2>02 · The decision boundary</h2>
+          <h2>03 · Questions and evidence</h2>
           <div className="flow">
             <div>
               <b>Answer</b>
@@ -76,18 +107,24 @@ export default function Architecture() {
             </div>
           </div>
           <p>
-            The configured evaluator (Groq GPT-OSS or Gnani Evon) receives one
-            topic, the current answer and relevant prior context. It proposes a
-            finding and a verbatim quote. The service rejects invented quotes
-            and sends uncertain answers to manual review. The planner can select
-            a technical failure scenario from a fixed bank based on the approach
-            mentioned. Only reviewed templates and recruiter questions can play.
+            In one request, the model proposes evidence, a follow-up and a
+            transition to the next planned skill. It sees the opening project
+            answer plus recent conversation. A personalized question must reuse
+            a meaningful word from a verbatim detail in the current answer. A
+            transition must also match the next planned topic. Simple checks
+            reject repeats, certain personal requests and unexpected tools.
+            These checks cannot guarantee relevance, so the recruiter can
+            inspect the exact exchange.
           </p>
           <p>
-            Each topic gets one core question and at most one follow-up. The
-            agent reserves 30 seconds for each remaining topic before probing.
-            Missing evidence stays unrated. The recruiter records a decision and
-            rationale. The model never sets the hiring outcome.
+            The server chooses whether to probe or move on. An incomplete answer
+            can receive one follow-up. Interviews of eight minutes or longer may
+            include a second if there is specific missing evidence and enough
+            time. Each remaining topic has a 30-second reserve before probing.
+            If a proposal fails validation, the interviewer uses the saved
+            question or backup probe. Missing evidence stays unrated. The
+            recruiter records a decision and rationale. The model never sets the
+            hiring outcome.
           </p>
         </section>
         <section className="panel">
@@ -137,9 +174,11 @@ export default function Architecture() {
               with a version check.
             </p>
             <p>
-              After a refresh, resume with the original deadline. Audio still in
-              flight is lost and must be repeated. Closing a tab can discard an
-              unsent answer.
+              A clarification saves the revised wording without grading a turn.
+              Playback, microphone input and submitted answers share the same
+              question revision. A refresh restores the exact wording and
+              original deadline. Audio still in flight is lost and must be
+              repeated. Closing a tab can discard an unsent answer.
             </p>
           </section>
           <section className="panel">
@@ -160,7 +199,7 @@ export default function Architecture() {
           </section>
         </div>
         <section className="panel">
-          <h2>03 · A path to 10,000 active interviews</h2>
+          <h2>04 · A path to 10,000 active interviews</h2>
           <p>
             Capacity estimate only. The free demo runs one instance with a daily
             provider budget. It has not been load-tested at this scale.
