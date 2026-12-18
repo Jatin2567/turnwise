@@ -35,6 +35,7 @@ type Session = Preview & {
   remaining: number;
   history: { question: string; answer: string }[];
   repeat?: boolean;
+  repair?: "repeat" | "think" | "clarify";
 };
 type Endpoint = { sid: string; invite: string; device: string };
 export default function Interview() {
@@ -49,6 +50,52 @@ export default function Interview() {
     [busy, setBusy] = useState(false),
     [text, setText] = useState(""),
     [remaining, setRemaining] = useState(0);
+  const [caption, setCaption] = useState(""),
+    [manual, setManual] = useState(false),
+    [level, setLevel] = useState(0),
+    [checking, setChecking] = useState(false),
+    [testResult, setTestResult] = useState("");
+  const manualRef = useRef(false);
+  const testStream = useRef<MediaStream | null>(null);
+  async function checkMic() {
+    if (!consent || checking) return;
+    setChecking(true);
+    setTestResult("");
+    let context: AudioContext | undefined;
+    try {
+      context = new AudioContext();
+      await context.resume();
+      const stream = (testStream.current =
+        await navigator.mediaDevices.getUserMedia({ audio: true }));
+      if (!active.current) return;
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      context.createMediaStreamSource(stream).connect(analyser);
+      const data = new Float32Array(1024);
+      let peak = 0;
+      for (let i = 0; i < 38 && active.current; i++) {
+        analyser.getFloatTimeDomainData(data);
+        const rms = Math.sqrt(
+          data.reduce((sum, v) => sum + v * v, 0) / data.length,
+        );
+        peak = Math.max(peak, rms);
+        setLevel(Math.min(1, 8 * rms));
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      setTestResult(
+        peak > 0.013
+          ? "Microphone detected sound."
+          : "Little sound detected. Check the input device or try text.",
+      );
+    } catch {
+      setTestResult("No microphone access. Check permissions or choose text.");
+    } finally {
+      testStream.current?.getTracks().forEach((t) => t.stop());
+      await context?.close();
+      setChecking(false);
+      setLevel(0);
+    }
+  }
   const endpoint = useRef<Endpoint>({ sid: "", invite: "", device: "" }),
     live = useRef<Session | undefined>(undefined),
     deadline = useRef(0),
@@ -58,6 +105,8 @@ export default function Interview() {
       interruptions: 0,
       reconnects: 0,
       playback_ms: null as null | number,
+      response_ms: null as null | number,
+      interruption_ms: null as null | number,
     }),
     active = useRef(true);
   const path = () => "room/" + endpoint.current.sid;
@@ -78,8 +127,12 @@ export default function Interview() {
       setStatus("Complete");
       return;
     }
-    if (audio.current) void audio.current.ask(s.prompt, s.seq);
-    else setStatus("Text mode");
+    if (s.repair === "think")
+      warn("Take a moment. The timer is still running. Continue when ready.");
+    if (audio.current) {
+      audio.current.setManual(manualRef.current);
+      void audio.current.ask(s.prompt, s.seq, s.repair);
+    } else setStatus("Text mode");
   }
   async function sync() {
     const { device } = endpoint.current;
@@ -102,6 +155,7 @@ export default function Interview() {
     setBusy(true);
     audio.current?.pause();
     setStatus("Thinking");
+    warn("");
     setError("");
     setText("");
     const payload = {
@@ -111,7 +165,13 @@ export default function Interview() {
       uid: crypto.randomUUID(),
     };
     sessionStorage.setItem(cache(), JSON.stringify(payload));
-    metrics.current = { interruptions: 0, reconnects: 0, playback_ms: null };
+    metrics.current = {
+      interruptions: 0,
+      reconnects: 0,
+      playback_ms: null,
+      response_ms: null,
+      interruption_ms: null,
+    };
     try {
       for (let i = 0; i < 4 && active.current; i++) {
         try {
@@ -157,8 +217,16 @@ export default function Interview() {
       status: setStatus,
       warn,
       submit,
-      interrupt: () => metrics.current.interruptions++,
-      playback: (ms) => (metrics.current.playback_ms = ms),
+      caption: setCaption,
+      level: setLevel,
+      interrupt: (ms) => {
+        metrics.current.interruptions++;
+        if (ms !== null) metrics.current.interruption_ms = ms;
+      },
+      playback: (ms, response) => {
+        metrics.current.playback_ms = ms;
+        metrics.current.response_ms = response;
+      },
       lost: () => metrics.current.reconnects++,
     }));
     try {
@@ -200,7 +268,10 @@ export default function Interview() {
       }
       setInfo(p);
     })().catch((e) => setError(e.message));
-    const stop = () => release();
+    const stop = () => {
+      release();
+      testStream.current?.getTracks().forEach((t) => t.stop());
+    };
     window.addEventListener("pagehide", stop);
     const timer = setInterval(() => {
       if (!live.current || live.current.phase === "Completed") return;
@@ -215,6 +286,7 @@ export default function Interview() {
     }, 1000);
     return () => {
       active.current = false;
+      stop();
       clearInterval(timer);
       release();
       window.removeEventListener("pagehide", stop);
@@ -356,14 +428,35 @@ export default function Interview() {
                 <input
                   type="checkbox"
                   checked={consent}
+                  disabled={checking || busy}
                   onChange={(e) => setConsent(e.target.checked)}
                 />
                 I understand this is AI and consent to transcript storage,
                 evaluation and audio processing if I use voice.
               </label>
+              {spoken && consent && (
+                <div className="mic-check">
+                  <div className="row between">
+                    <button disabled={checking || busy} onClick={checkMic}>
+                      <Mic />
+                      {checking ? "Speak now…" : "Test microphone"}
+                    </button>
+                    <meter
+                      min={0}
+                      max={1}
+                      value={level}
+                      aria-label="Microphone level"
+                    />
+                  </div>
+                  <small role="status">
+                    {testResult ||
+                      "Three seconds on this device. No audio is sent."}
+                  </small>
+                </div>
+              )}
               <button
                 className="primary full"
-                disabled={busy || !consent || !alias.trim()}
+                disabled={busy || checking || !consent || !alias.trim()}
                 onClick={begin}
               >
                 {info.started ? "Resume" : "Start"} interview
@@ -393,18 +486,71 @@ export default function Interview() {
                   {status}
                 </span>
               </div>
-              <Wave
-                active={["Speaking", "Listening", "Transcribing"].includes(
-                  status,
-                )}
-              />
+              <div className="topic-progress" aria-label="Interview progress">
+                {Array.from({ length: room.count }, (_, i) => (
+                  <i className={i <= room.index ? "filled" : ""} key={i} />
+                ))}
+              </div>
+              <div
+                style={{
+                  transform:
+                    spoken && status !== "Speaking"
+                      ? "scaleY(" + (0.4 + level * 1.1) + ")"
+                      : "none",
+                  transition: "transform 100ms ease",
+                }}
+              >
+                <Wave
+                  active={["Speaking", "Listening", "Transcribing"].includes(
+                    status,
+                  )}
+                />
+              </div>
               <h2 aria-live="polite">{room.prompt}</h2>
               <small>
                 AI interviewer ·{" "}
                 {spoken
-                  ? "Pause after your answer to submit"
+                  ? manual
+                    ? "Send when ready · A pause will not submit your answer"
+                    : "Pause to send · Say “repeat”, “clarify” or “let me think”"
                   : "Type your answer below"}
               </small>
+              {spoken && (
+                <div className="captions">
+                  <div className="row between wrap">
+                    <b>Live transcript</b>
+                    <label className="manual">
+                      <input
+                        type="checkbox"
+                        checked={manual}
+                        disabled={busy}
+                        onChange={(e) => {
+                          setManual(e.target.checked);
+                          manualRef.current = e.target.checked;
+                          audio.current?.setManual(e.target.checked);
+                        }}
+                      />
+                      Send manually
+                    </label>
+                  </div>
+                  <p aria-live="polite">
+                    {caption ||
+                      (busy
+                        ? "Saving your answer…"
+                        : "Your words appear here as you speak.")}
+                  </p>
+                  {caption && (
+                    <button
+                      className="primary"
+                      disabled={busy || status === "Transcribing"}
+                      onClick={() => audio.current?.finish()}
+                    >
+                      <Send />
+                      Send answer
+                    </button>
+                  )}
+                </div>
+              )}
               {!spoken && (
                 <form
                   onSubmit={(e) => {
@@ -430,7 +576,17 @@ export default function Interview() {
                 {spoken && (
                   <button
                     disabled={busy}
-                    onClick={() => audio.current?.ask(room.prompt, room.seq)}
+                    onClick={() => {
+                      if (
+                        !caption ||
+                        confirm("Discard this draft and replay the question?")
+                      )
+                        audio.current?.ask(
+                          room.prompt,
+                          room.seq,
+                          room.repair === "clarify" ? "clarify" : "repeat",
+                        );
+                    }}
                   >
                     <Volume2 />
                     Repeat
@@ -446,12 +602,19 @@ export default function Interview() {
                   disabled={busy}
                   onClick={async () => {
                     if (spoken) {
+                      if (caption) setText(caption);
                       release();
                       setSpoken(false);
                       warn("");
                       setStatus("Text mode");
-                    } else if (await enable(room.gnani))
-                      audio.current?.ask(room.prompt, room.seq);
+                    } else if (await enable(room.gnani)) {
+                      audio.current?.setManual(manualRef.current);
+                      audio.current?.ask(
+                        room.prompt,
+                        room.seq,
+                        room.repair === "clarify" ? "clarify" : "repeat",
+                      );
+                    }
                   }}
                 >
                   {spoken ? (
