@@ -223,22 +223,21 @@ async def extract(state, key):
     if adaptive:
         instruction += dialogue.DIRECTION
         payload.update(
-            {
-                field: state.get(field)
-                for field in ("role", "level", "next_criterion", "depth")
-            }
+            {field: state.get(field) for field in ("role", "level", "depth")}
         )
     try:
         data, model = await model_json(instruction, payload, key)
         if not isinstance(data, dict):
             raise TypeError("Invalid turn")
         fields = {
-            k: v for k, v in data.items() if k not in {"anchor", "deeper", "transition"}
+            k: v
+            for k, v in data.items()
+            if k not in {"anchor", "deeper", "project", "transition"}
         }
         finding = validate(fields, answer, model)
         if adaptive:
             finding["_deeper"] = dialogue.grounded(state, data)
-            finding["_transition"] = dialogue.grounded(state, data, advance=True)
+            finding["_transition"] = dialogue.transition(state, data)
         return finding
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
