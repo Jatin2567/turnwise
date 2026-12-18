@@ -71,6 +71,49 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model.await_args.args[1], {**BRIEF, "count": 2})
         self.assertEqual("fixture", result["source"])
 
+    async def test_repair_invalid_draft_without_silent_product_assumptions(self):
+        brief = planning.Brief(**BRIEF)
+        bad = {
+            "criteria": [
+                {
+                    **ROWS[0],
+                    "question": "Describe your recommendation service. What did you implement?",
+                },
+                ROWS[1],
+            ]
+        }
+        attempts = []
+
+        async def credit():
+            attempts.append(True)
+            return True
+
+        with patch.object(
+            agent,
+            "model_json",
+            side_effect=[(bad, "fixture"), ({"criteria": ROWS}, "fixture")],
+        ) as model:
+            result = await planning.generate(brief, "fixture", credit)
+        self.assertEqual(2, model.await_count)
+        self.assertEqual([True], attempts)
+        self.assertEqual(result["criteria"], ROWS)
+        with self.assertRaises(ValueError):
+            planning.align(
+                brief,
+                [
+                    ROWS[0],
+                    {**ROWS[1], "question": "What did you personally implement?"},
+                ],
+            )
+
+        async def empty():
+            return False
+
+        with patch.object(agent, "model_json", return_value=(bad, "fixture")) as model:
+            result = await planning.generate(brief, "fixture", empty)
+        model.assert_awaited_once()
+        self.assertEqual("Project template", result["source"])
+
     async def test_broken_planner_never_uses_unrelated_defaults(self):
         brief = planning.Brief(role="Frontend developer", minutes=5)
         with patch.object(
