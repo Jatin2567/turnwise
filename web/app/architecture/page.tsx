@@ -12,8 +12,8 @@ export default function Architecture() {
         <h1>From voice to evidence</h1>
         <p className="lead">
           One web service hosts the Next.js export and FastAPI. PostgreSQL keeps
-          interview state across deploys. Gnani handles speech and technical
-          evidence extraction.
+          interview state across deploys. Gnani handles speech. A separate model
+          evaluates the technical evidence in each answer.
         </p>
         <section className="panel">
           <h2>01 · Live conversation</h2>
@@ -72,10 +72,11 @@ export default function Architecture() {
             </div>
           </div>
           <p>
-            Evon receives one topic, the current answer and relevant prior
-            context. It proposes a finding and a verbatim quote. The service
-            rejects invented quotes and sends uncertain answers to manual
-            review. Only approved questions can be spoken.
+            The configured evaluator (Groq GPT-OSS or Gnani Evon) receives one
+            topic, the current answer and relevant prior context. It proposes a
+            finding and a verbatim quote. The service rejects invented quotes
+            and sends uncertain answers to manual review. Only approved
+            questions can be spoken.
           </p>
           <p>
             Each topic gets one core question and at most one follow-up. The
