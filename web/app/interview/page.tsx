@@ -22,6 +22,7 @@ type Preview = {
   count: number;
   gnani: boolean;
   started: boolean;
+  evaluator: string;
 };
 type Session = Preview & {
   phase: string;
@@ -315,7 +316,9 @@ export default function Interview() {
                   <b>You control your microphone</b>
                   <p>
                     {info.gnani
-                      ? "Gnani processes speech and evaluates transcripts. If speech fails, your browser’s speech service may process audio."
+                      ? "Gnani processes speech. " +
+                        info.evaluator +
+                        " processes answer text for assessment. If speech fails, your browser’s speech service may process audio."
                       : "Voice uses your browser’s speech service, which may process audio remotely. A human reviews your answers."}{" "}
                     Turnwise stores transcripts and timing for the recruiter for
                     up to 7 days. It does not save raw audio. Use fictional
