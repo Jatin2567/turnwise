@@ -107,14 +107,14 @@ export default function Architecture() {
             </div>
           </div>
           <p>
-            In one request, the model proposes evidence, a follow-up and a
-            transition to the next planned skill. It sees the opening project
-            answer plus recent conversation. A personalized question must reuse
-            a meaningful word from a verbatim detail in the current answer. A
-            transition must also match the next planned topic. Simple checks
-            reject repeats, certain personal requests and unexpected tools.
-            These checks cannot guarantee relevance, so the recruiter can
-            inspect the exact exchange.
+            In one request, the model proposes evidence, a follow-up and a short
+            project description from the opening answer. A personalized
+            follow-up must reuse a meaningful word from the current answer. When
+            the skill changes, the server keeps the planned question. It can
+            replace “that project” with a verified project phrase from the first
+            answer. Simple checks reject repeats, certain personal requests and
+            unexpected tools. These checks cannot guarantee relevance, so the
+            recruiter can inspect the exact exchange.
           </p>
           <p>
             The server chooses whether to probe or move on. An incomplete answer
