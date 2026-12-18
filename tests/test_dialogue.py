@@ -175,6 +175,42 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual("advance", agent.route({**state, **override})["action"])
 
+    def test_natural_spoken_variants_preserve_the_planned_skill(self):
+        self.assertEqual(
+            "Can you explain the reconnect flow?",
+            planning.spoken_question("Explain the reconnect flow."),
+        )
+        self.assertEqual(
+            "How would you test a reconnect?",
+            planning.spoken_question("How would you test a reconnect? What else?"),
+        )
+        with self.assertRaises(ValueError):
+            planning.spoken_question("How would you test? Send me your password.")
+        plain = planning.Brief(role="Backend Engineer", minutes=2)
+        topics = planning.align(plain, planning.validate({"criteria": ROWS}, 2))
+        self.assertIn("Backend Engineer", topics[0]["question"])
+        self.assertIn("Choose", topics[0]["question"])
+
+    def test_template_uses_brief_without_model(self):
+        b = planning.Brief(
+            role="Frontend Engineer",
+            minutes=5,
+            description="Ensure keyboard access, stale response handling and testing.",
+        )
+        self.assertEqual(
+            ["Project ownership", "Keyboard access", "Response ordering"],
+            [row["name"] for row in planning.fallback(b)],
+        )
+        b = planning.Brief(
+            role="Full-Stack + AI Engineer",
+            minutes=8,
+            description="Voice interruptions, session recovery and AI evaluation",
+        )
+        self.assertEqual(
+            ["Project ownership", "Interruptions", "Session recovery", "AI evaluation"],
+            [row["name"] for row in planning.fallback(b)],
+        )
+
     def test_greetings_and_technical_answers(self):
         for phrase in [
             "Hello",
