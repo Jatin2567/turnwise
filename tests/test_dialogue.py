@@ -31,9 +31,9 @@ ROWS = [
         "rubric": "Describe how interrupted work is recovered.",
     },
 ]
-ANSWER = "I used a ring buffer for incoming speech."
+ANSWER = "I built a weather assistant. I used a ring buffer for incoming speech."
 PROBE = "How did you decide the size of the ring buffer?"
-TRANSITION = "What happens to the ring buffer during network recovery?"
+TRANSITION = "How would you handle network recovery in your weather assistant?"
 RAW = {
     "level": "partial",
     "probe": "mechanism",
@@ -41,7 +41,7 @@ RAW = {
     "note": "Names a buffer but omits the sizing decision.",
     "anchor": "ring buffer",
     "deeper": PROBE,
-    "transition": TRANSITION,
+    "project": "weather assistant",
 }
 STATE = {
     "role": ROLE,
@@ -152,10 +152,36 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
             "", dialogue.grounded({**STATE, "memory": [{"question": PROBE}]}, RAW)
         )
         self.assertEqual(
-            "", dialogue.grounded(STATE, {**RAW, "transition": PROBE}, True)
+            "", dialogue.transition(STATE, {**RAW, "project": "a database transaction"})
         )
         self.assertEqual(
             "", dialogue.grounded({**STATE, "answer": "I built something."}, RAW)
+        )
+
+    def test_new_skill_keeps_the_project_and_drops_the_mechanism(self):
+        state = {
+            **STATE,
+            "answer": "I committed updates in a single transaction.",
+            "memory": [{"answer": ANSWER}],
+            "next_criterion": {
+                "question": "How did you evaluate AI accuracy in that feature?"
+            },
+        }
+        self.assertEqual(
+            "How did you evaluate AI accuracy in your weather assistant?",
+            dialogue.transition(state, RAW),
+        )
+        for project in ["single transaction", "ring buffer", "banking portal", ""]:
+            self.assertEqual("", dialogue.transition(state, {"project": project}))
+        self.assertEqual(
+            "",
+            dialogue.transition(
+                {
+                    **state,
+                    "next_criterion": {"question": "How do you evaluate AI accuracy?"},
+                },
+                RAW,
+            ),
         )
 
     def test_depth_and_time_limits(self):
