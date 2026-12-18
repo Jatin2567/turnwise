@@ -1,0 +1,9 @@
+.git
+**/.env*
+**/__pycache__
+**/*.sqlite*
+**/node_modules
+**/.next
+**/out
+.venv
+*.zip

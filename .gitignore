@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.sqlite*
+*.log
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+*.zip
+.DS_Store
