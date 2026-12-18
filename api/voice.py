@@ -12,7 +12,7 @@ import httpx
 import websockets
 from fastapi import WebSocket
 
-from .agent import BASE, extract
+from .agent import BASE, MODEL, GROQ_MODEL, extract, provider
 
 STT = "wss://api.vachana.ai/stt/v3/stream"
 status = {"prisma": "off", "timbre": "off", "evon": "off"}
@@ -111,6 +111,8 @@ async def probe():
     """A bounded synthetic loopback once on boot, never on a public health request."""
     if not key():
         return
+    status.pop("evon", None)
+    status[provider()] = "checking"
     status.update(dict.fromkeys(status, "checking"))
     try:
         audio = await speak("Our database stores each payment exactly once.")
@@ -142,4 +144,6 @@ async def probe():
         ),
         key(),
     )
-    status["evon"] = "ok" if finding["source"].startswith("evon-") else "unverified"
+    status[provider()] = (
+        "ok" if finding["source"] in (MODEL, GROQ_MODEL) else "unverified"
+    )

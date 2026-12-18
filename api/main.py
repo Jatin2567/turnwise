@@ -252,6 +252,7 @@ def preview(sid: str, x_invite: str = Header()):
         "count": len(s["criteria"]),
         "gnani": bool(voice.key()),
         "started": bool(s["start"]),
+        "evaluator": "Groq" if agent.provider() == "groq" else "Gnani Evon",
     }
 
 
