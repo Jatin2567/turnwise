@@ -31,34 +31,7 @@ import {
   type Criterion,
 } from "./shared";
 
-const defaults: Criterion[] = [
-  {
-    name: "API reliability",
-    question:
-      "A checkout request times out after the payment succeeds. How would you make the retry safe?",
-    probe:
-      "Where would you store the request key, and what happens if two requests race?",
-    rubric:
-      "Identifies duplicate side effects, explains an atomic safeguard and tests concurrent retries.",
-  },
-  {
-    name: "React state",
-    question:
-      "A search box sometimes shows results from the previous query. How would you investigate and fix that?",
-    probe: "How would you reproduce two responses arriving in reverse order?",
-    rubric:
-      "Connects out-of-order responses to stale state, proposes cancellation or a request guard and a test.",
-  },
-  {
-    name: "AI evaluation",
-    question:
-      "A support assistant answers confidently but cites the wrong document. How would you measure and reduce that error?",
-    probe:
-      "What would a failing test case look like, and how would you check the fix?",
-    rubric:
-      "Separates retrieval and generation errors, verifies citations and describes a repeatable evaluation set.",
-  },
-];
+type Plan = { criteria: Criterion[]; source: string };
 const when = (stamp: number) =>
   new Date(stamp * 1000).toLocaleString("en-GB", {
     day: "numeric",
@@ -338,7 +311,11 @@ export default function Workspace() {
   const [mode, setMode] = useState("new"),
     [role, setRole] = useState("Full-Stack + AI Engineer"),
     [minutes, setMinutes] = useState(5),
-    [criteria, setCriteria] = useState(defaults),
+    [criteria, setCriteria] = useState<Criterion[]>([]),
+    [level, setLevel] = useState("Mid"),
+    [description, setDescription] = useState(""),
+    [source, setSource] = useState(""),
+    [building, setBuilding] = useState(false),
     [active, setActive] = useState(-1);
   const [list, setList] = useState<Screen[]>([]),
     [selected, select] = useState<Screen | null>(null),
@@ -400,13 +377,52 @@ export default function Workspace() {
     setErr("");
     window.scrollTo(0, 0);
   }
+  const count = minutes < 3 ? 2 : minutes < 8 ? 3 : minutes < 10 ? 4 : 5;
+  function resetPlan() {
+    setCriteria([]);
+    setActive(-1);
+    setSource("");
+    setErr("");
+  }
+  async function generate() {
+    setBuilding(true);
+    setErr("");
+    try {
+      const plan = await request<Plan>("plan", id("workspace"), {
+        role,
+        description,
+        minutes,
+        level,
+      });
+      setCriteria(plan.criteria);
+      setSource(plan.source);
+      setActive(-1);
+      return plan;
+    } catch (e: any) {
+      setErr(e.message);
+      return null;
+    } finally {
+      setBuilding(false);
+    }
+  }
   async function create() {
     setLoading(true);
+    setErr("");
     try {
+      const plan = criteria.length ? { criteria, source } : await generate();
+      if (!plan) return;
+      if (!criteria.length && plan.source === "Project template") {
+        setErr(
+          "AI planning is unavailable. Review the project template below before creating the link.",
+        );
+        return;
+      }
       const s = await request<Screen>("screens", id("workspace"), {
         role,
         minutes,
-        criteria,
+        level,
+        adaptive: true,
+        criteria: plan.criteria,
       });
       setList([s, ...list]);
       change("list", s);
@@ -418,6 +434,7 @@ export default function Workspace() {
   }
   const ready =
     role.trim().length > 1 &&
+    criteria.length <= minutes + 1 &&
     criteria.every(
       (c) =>
         c.name.trim().length > 1 &&
@@ -456,126 +473,216 @@ export default function Workspace() {
         )}
         {mode === "new" ? (
           <>
-            <h1>Set up an interview</h1>
+            <h1>Build an interview</h1>
             <p className="lead">
-              Choose the questions and define what a good answer should cover.
+              Describe the role. Turnwise plans the questions and follows up on
+              what each candidate says.
             </p>
             <div className="columns">
               <section className="panel setup">
-                <div className="fields">
+                <fieldset className="planner" disabled={loading || building}>
                   <label>
                     Role
                     <input
                       value={role}
                       maxLength={85}
-                      onChange={(e) => setRole(e.target.value)}
+                      onChange={(e) => {
+                        setRole(e.target.value);
+                        resetPlan();
+                      }}
                     />
                   </label>
+                  <div className="fields">
+                    <label>
+                      Experience
+                      <select
+                        value={level}
+                        onChange={(e) => {
+                          setLevel(e.target.value);
+                          resetPlan();
+                        }}
+                      >
+                        <option value="Entry">Entry level</option>
+                        <option value="Mid">Mid level</option>
+                        <option value="Senior">Senior</option>
+                      </select>
+                    </label>
+                    <label>
+                      Time limit
+                      <select
+                        value={minutes}
+                        onChange={(e) => {
+                          setMinutes(+e.target.value);
+                          resetPlan();
+                        }}
+                      >
+                        {[2, 3, 5, 8, 10, 12].map((n) => (
+                          <option key={n} value={n}>
+                            {n} minutes
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                   <label>
-                    Time limit
-                    <select
-                      value={minutes}
-                      onChange={(e) => setMinutes(+e.target.value)}
-                    >
-                      {[2, 3, 5, 8, 10, 12].map((n) => (
-                        <option key={n} value={n}>
-                          {n} minutes
-                        </option>
-                      ))}
-                    </select>
+                    Job description or focus{" "}
+                    <span className="optional">Optional</span>
+                    <textarea
+                      maxLength={3200}
+                      rows={4}
+                      value={description}
+                      placeholder="For example, build a voice assistant with React and FastAPI. Focus on interruptions, reconnects and answer quality."
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        resetPlan();
+                      }}
+                    />
                   </label>
-                </div>
-                <div className="rule" />
-                <div className="row between">
-                  <h3>Evaluation criteria</h3>
-                  <small>{criteria.length} of 5</small>
-                </div>
-                <p>
-                  Expand a topic to edit the question, follow-up and rubric.
-                </p>
-                {criteria.map((c, i) => (
-                  <div
-                    className={"topic " + (active === i ? "expanded" : "")}
-                    key={i}
-                  >
+                  <small>
+                    Use job requirements only. The model uses this text to draft
+                    the plan. Leave out personal details and links.
+                  </small>
+                  <div className="plan-row">
                     <button
-                      aria-expanded={active === i}
-                      className="topicHeader"
-                      onClick={() => setActive(active === i ? -1 : i)}
+                      type="button"
+                      className="draft-plan"
+                      disabled={role.trim().length < 2}
+                      onClick={generate}
                     >
-                      <span className="number">0{i + 1}</span>
-                      <span>{c.name || "New criterion"}</span>
-                      <ChevronDown />
+                      <Sparkles />
+                      {building
+                        ? "Building plan…"
+                        : criteria.length
+                          ? "Regenerate plan"
+                          : "Preview AI plan"}
                     </button>
-                    {active === i && (
-                      <div className="editor">
-                        {(["name", "question", "probe", "rubric"] as const).map(
-                          (k, j) => {
-                            const attrs = {
-                              value: c[k],
-                              maxLength: [65, 340, 260, 300][j],
-                              onChange: (
-                                e: React.ChangeEvent<
-                                  HTMLInputElement | HTMLTextAreaElement
-                                >,
-                              ) =>
-                                setCriteria(
-                                  criteria.map((old, index) =>
-                                    i === index
-                                      ? { ...old, [k]: e.target.value }
-                                      : old,
-                                  ),
-                                ),
-                            };
-                            return (
-                              <label key={k}>
-                                {
-                                  [
-                                    "Topic",
-                                    "Opening question",
-                                    "Follow-up for a vague answer",
-                                    "Evidence to look for",
-                                  ][j]
-                                }
-                                {j === 0 ? (
-                                  <input {...attrs} />
-                                ) : (
-                                  <textarea {...attrs} />
-                                )}
-                              </label>
-                            );
-                          },
-                        )}
+                    <span aria-live="polite">
+                      {criteria.length ? criteria.length : count} topics ·{" "}
+                      {minutes} min
+                    </span>
+                  </div>
+                  {!criteria.length && (
+                    <div className="plan-note">
+                      <b>Start with their work</b>
+                      <p>
+                        Ask about a project, probe one decision, then explore
+                        the next skill using the same example.
+                      </p>
+                      <small>
+                        Preview and edit the plan here, or create a link
+                        directly.
+                      </small>
+                    </div>
+                  )}
+                  {criteria.length > 0 && (
+                    <>
+                      <div className="rule" />
+                      <div className="row between wrap">
+                        <h3>Interview plan</h3>
+                        <small>
+                          {source === "Project template"
+                            ? "Project template"
+                            : "AI draft · " + source}
+                        </small>
+                      </div>
+                      <p>
+                        {source === "Project template"
+                          ? "AI planning was unavailable. Check these fallback questions against your requirements."
+                          : "Review the questions and evidence criteria. During the interview, phrasing adapts to the candidate’s answers."}
+                      </p>
+                      {criteria.map((c, i) => (
+                        <div
+                          className={
+                            "topic " + (active === i ? "expanded" : "")
+                          }
+                          key={i}
+                        >
+                          <button
+                            aria-expanded={active === i}
+                            className="topicHeader"
+                            onClick={() => setActive(active === i ? -1 : i)}
+                          >
+                            <span className="number">0{i + 1}</span>
+                            <span className="topic-copy">
+                              {c.name || "New criterion"}
+                              {active !== i && <small>{c.question}</small>}
+                            </span>
+                            <ChevronDown />
+                          </button>
+                          {active === i && (
+                            <div className="editor">
+                              {(
+                                ["name", "question", "probe", "rubric"] as const
+                              ).map((k, j) => {
+                                const attrs = {
+                                  value: c[k],
+                                  maxLength: [65, 340, 260, 300][j],
+                                  onChange: (
+                                    e: React.ChangeEvent<
+                                      HTMLInputElement | HTMLTextAreaElement
+                                    >,
+                                  ) =>
+                                    setCriteria(
+                                      criteria.map((old, index) =>
+                                        i === index
+                                          ? { ...old, [k]: e.target.value }
+                                          : old,
+                                      ),
+                                    ),
+                                };
+                                return (
+                                  <label key={k}>
+                                    {
+                                      [
+                                        "Topic",
+                                        "Opening question",
+                                        "Backup follow-up",
+                                        "Evidence to look for",
+                                      ][j]
+                                    }
+                                    {j === 0 ? (
+                                      <input {...attrs} />
+                                    ) : (
+                                      <textarea {...attrs} />
+                                    )}
+                                  </label>
+                                );
+                              })}
+                              <button
+                                disabled={criteria.length === 1}
+                                className="danger"
+                                onClick={() => {
+                                  setCriteria(
+                                    criteria.filter((_, j) => j !== i),
+                                  );
+                                  setActive(-1);
+                                }}
+                              >
+                                <Trash2 />
+                                Remove topic
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                      {criteria.length < Math.min(5, minutes + 1) && (
                         <button
-                          disabled={criteria.length === 1}
-                          className="danger"
+                          className="link add"
                           onClick={() => {
-                            setCriteria(criteria.filter((_, j) => j !== i));
-                            setActive(-1);
+                            setCriteria([
+                              ...criteria,
+                              { name: "", question: "", probe: "", rubric: "" },
+                            ]);
+                            setActive(criteria.length);
                           }}
                         >
-                          <Trash2 />
-                          Remove topic
+                          <CirclePlus />
+                          Add criterion
                         </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {criteria.length < 5 && (
-                  <button
-                    className="link add"
-                    onClick={() => {
-                      setCriteria([
-                        ...criteria,
-                        { name: "", question: "", probe: "", rubric: "" },
-                      ]);
-                      setActive(criteria.length);
-                    }}
-                  >
-                    <CirclePlus />
-                    Add criterion
-                  </button>
-                )}
+                      )}
+                    </>
+                  )}
+                </fieldset>
               </section>
               <aside>
                 <div className="panel preview">
@@ -590,10 +697,21 @@ export default function Workspace() {
                       <Clock3 />
                       {minutes} min<span>·</span>
                       <Mic />
-                      {criteria.length} topics<span>·</span>English
+                      {criteria.length || count} topics<span>·</span>English
                     </div>
                   </div>
                   <div className="pad">
+                    <div className="info">
+                      <Sparkles />
+                      <div>
+                        <b>Adaptive voice interview</b>
+                        <p>
+                          {criteria.length
+                            ? "Your chosen criteria stay fixed. Follow-ups adapt to the answer."
+                            : "The link includes an interview plan generated from this role."}
+                        </p>
+                      </div>
+                    </div>
                     <div className="info">
                       <ShieldCheck />
                       <div>
@@ -605,12 +723,16 @@ export default function Workspace() {
                       </div>
                     </div>
                     <button
-                      disabled={!ready || loading}
+                      disabled={!ready || loading || building}
                       className="primary full"
                       onClick={create}
                     >
                       <Link2 />
-                      {loading ? "Creating…" : "Create interview link"}
+                      {building
+                        ? "Building plan…"
+                        : loading
+                          ? "Creating…"
+                          : "Create interview link"}
                       <ArrowRight />
                     </button>
                     <small className="center">

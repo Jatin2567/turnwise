@@ -1040,3 +1040,126 @@ mark {
     padding: 12px;
   }
 }
+
+.planner {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.planner .fields {
+  margin: 18px 0;
+  grid-template-columns: 1fr 1fr;
+}
+.planner .optional {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 4px;
+}
+.planner textarea {
+  margin-bottom: 7px;
+}
+.planner > small,
+.plan-note small,
+.topic-copy small {
+  display: block;
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--muted);
+  font-size: 13px;
+}
+.plan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 21px;
+}
+.plan-row span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.draft-plan {
+  padding: 11px 15px;
+  border-radius: 10px;
+  color: var(--accent);
+  background: var(--tint);
+  font-size: 14px;
+  border: 1px solid #d7d2ff;
+}
+.draft-plan:hover:enabled {
+  background: #e7e4ff;
+}
+.plan-note {
+  margin-top: 21px;
+  padding: 18px 18px 16px;
+  border-radius: 13px;
+  background: #f6f7fc;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.plan-note p {
+  margin: 4px 0 8px;
+}
+.topic-copy {
+  flex: 1;
+  min-width: 0;
+}
+.topic-copy small {
+  margin-top: 6px;
+}
+.preview .info + .info {
+  margin-top: 16px;
+}
+.interview-path {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 14px 0 12px;
+  padding: 0;
+  list-style: none;
+}
+.interview-path li {
+  background: var(--tint);
+  color: #5246a9;
+  padding: 6px 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.stage .current-skill {
+  font-weight: 650;
+  font-size: 13px;
+  color: var(--accent);
+  margin: 14px 0 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .planner .fields {
+    gap: 10px;
+  }
+  .planner select {
+    padding: 9px 6px;
+    font-size: 14px;
+  }
+  .topicHeader {
+    padding: 12px;
+    gap: 9px;
+  }
+  .plan-note {
+    padding: 13px;
+  }
+  .draft-plan {
+    width: 100%;
+  }
+  .plan-row {
+    justify-content: center;
+  }
+  .stage h2 {
+    font-size: 20px;
+  }
+}
