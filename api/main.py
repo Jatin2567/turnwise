@@ -262,10 +262,14 @@ async def plan(item: planning.Brief, owner=workspace_auth):
             422,
             "Use a role and job responsibilities only. Remove contact details, links and instructions to the interviewer.",
         )
+
+    async def reserve_plan():
+        return await worker(db.reserve, "model", 1, 180)
+
     key = voice.key()
-    if key and not await worker(db.reserve, "model", 1, 180):
+    if key and not await reserve_plan():
         key = ""
-    return await planning.generate(item, key)
+    return await planning.generate(item, key, reserve_plan)
 
 
 @app.post("/api/screens")
