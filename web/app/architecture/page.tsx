@@ -37,15 +37,19 @@ export default function Architecture() {
             The microphone starts only after explicit consent. The browser
             streams 16 kHz mono PCM in 32 ms frames over a WebSocket. A speech
             onset stops playback locally. Each new turn cancels stale playback
-            and opens a fresh recognition stream. Short questions use complete
-            WAV responses.
+            and opens a fresh recognition stream. Timbre sends small audio
+            chunks over SSE. FastAPI relays 16 kHz PCM for scheduled playback. A
+            WAV retry is possible before playback begins.
           </p>
           <p>
-            Prisma returns a transcript. The server binds the exact text to the
-            session and question with a signature. Browser recognition and typed
-            answers have separate, unverified labels. A verified segment
-            confirms its source only. It cannot prove who spoke or whether they
-            used assistance.
+            Prisma segments accumulate into a signed draft. A short grace period
+            extends when a sentence sounds unfinished. Resumed speech cancels
+            submission and candidates can choose manual sending. Repeat,
+            clarification and thinking requests leave the evidence unchanged.
+            The server binds the exact text to the session and question with a
+            signature. Browser recognition and typed answers have separate,
+            unverified labels. A verified segment confirms its source only. It
+            cannot prove who spoke or whether they used assistance.
           </p>
         </section>
         <section className="panel">
@@ -75,14 +79,52 @@ export default function Architecture() {
             The configured evaluator (Groq GPT-OSS or Gnani Evon) receives one
             topic, the current answer and relevant prior context. It proposes a
             finding and a verbatim quote. The service rejects invented quotes
-            and sends uncertain answers to manual review. Only approved
-            questions can be spoken.
+            and sends uncertain answers to manual review. The planner can select
+            a technical failure scenario from a fixed bank based on the approach
+            mentioned. Only reviewed templates and recruiter questions can play.
           </p>
           <p>
             Each topic gets one core question and at most one follow-up. The
             agent reserves 30 seconds for each remaining topic before probing.
             Missing evidence stays unrated. The recruiter records a decision and
             rationale. The model never sets the hiring outcome.
+          </p>
+        </section>
+        <section className="panel">
+          <h2>Checks after each answer</h2>
+          <div className="flow">
+            <div>
+              <b>Turn saved</b>
+              <small>Answer + proposed finding</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>Second assessment</b>
+              <small>Fresh prompt · same provider</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>Compare</b>
+              <small>Quote, reasoning, earlier claims</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>Report</b>
+              <small>Agreement or manual review</small>
+            </div>
+          </div>
+          <p>
+            A background task reviews the proposed rationale without seeing the
+            first rating. It checks whether the answer supports the rationale,
+            looks for contradictions, and independently classifies the answer.
+            Both passes share a model and can share mistakes. The reviewer
+            always has the original text.
+          </p>
+          <p>
+            PostgreSQL stores each result separately from the conversation. A
+            30-second processing lease prevents duplicate work. Opening the
+            report retries unfinished checks after a restart. Until
+            confirmation, the recruiter sees no proposed rating.
           </p>
         </section>
         <div className="pair">
@@ -104,9 +146,10 @@ export default function Architecture() {
             <h3>Signals and limitations</h3>
             <p>
               Each report shows model processing time, available STT latency,
-              playback start, interruptions and reconnects. The health endpoint
-              separates database readiness from a synthetic speech and model
-              check.
+              playback start, interruptions and reconnects. Voice latency
+              estimates run from the last loud microphone frame to scheduled
+              playback. The health endpoint separates database readiness from a
+              synthetic speech and model check.
             </p>
             <p>
               Only transcripts and metadata persist here. Access expires seven
