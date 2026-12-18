@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool as worker
 
-from . import agent, db, voice
+from . import agent, db, dialogue, planning, voice
 
 load_dotenv()
 now = lambda: int(time.time())
@@ -102,17 +102,12 @@ class Clean(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
 
-class Topic(Clean):
-    name: str = Field(min_length=2, max_length=65)
-    question: str = Field(min_length=8, max_length=340)
-    probe: str = Field(min_length=8, max_length=260)
-    rubric: str = Field(min_length=6, max_length=300)
-
-
 class Setup(Clean):
     role: str = Field(min_length=2, max_length=85)
     minutes: int = Field(ge=2, le=12)
-    criteria: list[Topic] = Field(min_length=1, max_length=5)
+    criteria: list[planning.Topic] = Field(min_length=1, max_length=5)
+    adaptive: bool = False
+    level: Literal["Entry", "Mid", "Senior"] = "Mid"
 
 
 class Entry(Clean):
@@ -123,7 +118,8 @@ class Entry(Clean):
 
 
 class Reply(Clean):
-    seq: int = Field(ge=0, le=10)
+    seq: int = Field(ge=0, le=15)
+    revision: int | None = Field(default=None, ge=1)
     response_ms: int | None = Field(default=None, ge=0, le=120000)
     interruption_ms: int | None = Field(default=None, ge=0, le=120000)
     uid: str = Field(min_length=8, max_length=100)
@@ -215,6 +211,9 @@ def view(s):
         "count": len(s["criteria"]),
         "index": s["index"],
         "seq": len(s["turns"]),
+        "revision": s["version"],
+        "topic": s["criteria"][s["index"]]["name"],
+        "adaptive": s.get("adaptive", False),
         "prompt": "" if done else s["prompt"],
         "followup": s["followup"],
         "phase": phase(s),
@@ -251,6 +250,24 @@ def health():
     }
 
 
+@app.post("/api/plan")
+async def plan(item: planning.Brief, owner=workspace_auth):
+    limit("plan:" + owner, 6)
+    if (
+        dialogue.unsafe(item.role)
+        or dialogue.unsafe(" ".join(item.description.split()))
+        or agent.CONTROL.search(item.description)
+    ):
+        raise HTTPException(
+            422,
+            "Use a role and job responsibilities only. Remove contact details, links and instructions to the interviewer.",
+        )
+    key = voice.key()
+    if key and not await worker(db.reserve, "model", 1, 180):
+        key = ""
+    return await planning.generate(item, key)
+
+
 @app.post("/api/screens")
 def create(item: Setup, owner=workspace_auth):
     limit("create", 40)
@@ -274,7 +291,9 @@ def create(item: Setup, owner=workspace_auth):
         "alias": "",
         "turns": [],
         "reviews": [],
-        "prompt": item.criteria[0].question,
+        "prompt": dialogue.opening(item.criteria[0].question)
+        if item.adaptive
+        else item.criteria[0].question,
         "policy": agent.VERSION,
     }
     db.insert(s, owner)
@@ -331,6 +350,8 @@ def preview(sid: str, x_invite: str = Header()):
         "count": len(s["criteria"]),
         "gnani": bool(voice.key()),
         "started": bool(s["start"]),
+        "adaptive": s.get("adaptive", False),
+        "topics": [t["name"] for t in s["criteria"]],
         "evaluator": "Groq" if agent.provider() == "groq" else "Gnani Evon",
     }
 
@@ -363,37 +384,60 @@ async def reply(sid: str, item: Reply, tasks: BackgroundTasks, device=workspace_
     s = await worker(authorized, sid, device)
     if ended(s) or any(t["uid"] == item.uid for t in s["turns"]):
         return view(s)
-    if item.seq != len(s["turns"]):
+    if item.seq != len(s["turns"]) or (
+        item.revision is not None and item.revision != s["version"]
+    ):
         raise HTTPException(409, "This answer is for an earlier question.")
     if item.method == "gnani" and not secrets.compare_digest(
         voice.proof(s, item.answer).encode(), item.signature.encode()
     ):
         raise HTTPException(422, "Unverified voice segment. Please repeat or use text.")
+    if item.method != "keyboard" and dialogue.echo(item.answer, s["prompt"]):
+        return {**view(s), "repair": "echo"}
     cmd = agent.command(item.answer)
     if cmd:
-        result = {**view(s), "repeat": cmd == "repeat", "repair": cmd}
-        if cmd == "clarify":
-            result["prompt"] = agent.clarification(s)
-        return result
+        if cmd == "clarify" and not s.get("base_prompt"):
+            rephrased = agent.clarification(s)
+            s["base_prompt"] = s["prompt"]
+            s["prompt"] = rephrased
+            await worker(db.save, s)
+        return {**view(s), "repeat": cmd == "repeat", "repair": cmd}
     idx = s["index"]
     received = now()
     remaining = s["deadline"] - received
     begin = time.monotonic()
     state = {
+        "role": s["role"],
+        "level": s.get("level", "Mid"),
+        "minutes": s["minutes"],
+        "adaptive": s.get("adaptive", False),
+        "depth": sum(t["topic"] == idx for t in s["turns"]),
+        "next_criterion": s["criteria"][idx + 1]
+        if idx + 1 < len(s["criteria"])
+        else None,
         "criterion": s["criteria"][idx],
         "question": s["prompt"],
         "answer": item.answer,
         "prior": s["turns"][-1]["answer"] if s["followup"] else "",
         "memory": [
-            {"topic": s["criteria"][t["topic"]]["name"], "answer": t["answer"][:400]}
-            for t in s["turns"][-4:]
+            {
+                "topic": s["criteria"][t["topic"]]["name"],
+                "question": t["question"],
+                "answer": t["answer"][:550],
+            }
+            for t in (
+                s["turns"] if len(s["turns"]) <= 5 else s["turns"][:1] + s["turns"][-4:]
+            )
             if not agent.CONTROL.search(t["answer"])
+            and not dialogue.unsafe(t["answer"])
         ],
         "seconds": remaining,
         "left": len(s["criteria"]) - idx - 1,
         "followup": s["followup"],
     }
     key = voice.key()
+    if agent.SKIP.fullmatch(item.answer) or agent.CONTROL.search(item.answer):
+        key = ""
     if key and not await worker(db.reserve, "model", 1, 180):
         key = ""
     result = await agent.run(state, key)
@@ -406,19 +450,27 @@ async def reply(sid: str, item: Reply, tasks: BackgroundTasks, device=workspace_
         "question": s["prompt"],
         "followup": s["followup"],
         "agent_ms": elapsed,
-        "finding": result["finding"],
+        "finding": {
+            k: v for k, v in result["finding"].items() if not k.startswith("_")
+        },
         "requires_check": result["finding"]["level"] != "unreviewed",
         "route": result["reasoning"],
     }
+    s.pop("base_prompt", None)
     s["turns"].append(t)
     if result["action"] == "probe" and s["deadline"] - now() >= 20 + 30 * state["left"]:
         s.update(followup=True, prompt=result["next_question"])
     elif idx + 1 < len(s["criteria"]) and s["deadline"] - now() >= 12:
         if result["action"] == "probe":
             t["route"] = "Time reserved for remaining topics"
-        s.update(
-            index=idx + 1, followup=False, prompt=s["criteria"][idx + 1]["question"]
-        )
+        topic = s["criteria"][idx + 1]
+        prompt = topic["question"]
+        if state["adaptive"]:
+            prompt = dialogue.bridge(topic)
+            if result["action"] == "advance" and result.get("next_question"):
+                prompt = result["next_question"]
+                t["route"] += " · Continue with the candidate's example"
+        s.update(index=idx + 1, followup=False, prompt=prompt)
     else:
         s["end"] = min(now(), s["deadline"])
     await worker(db.save, s)
@@ -441,14 +493,18 @@ async def audio(
     sid: str,
     seq: int,
     streaming: bool = False,
-    clarify: bool = False,
+    revision: int | None = None,
     device=workspace_auth,
 ):
     s = await worker(authorized, sid, device, True)
-    if not voice.key() or seq != len(s["turns"]):
+    if (
+        not voice.key()
+        or seq != len(s["turns"])
+        or (revision is not None and revision != s["version"])
+    ):
         raise HTTPException(409, "No speech available")
     limit("tts:" + sid, 6)
-    prompt = agent.clarification(s) if clarify else s["prompt"]
+    prompt = s["prompt"]
     if not await worker(db.reserve, "speech", len(prompt), 24000):
         raise HTTPException(429, "Speech quota reached")
     try:
@@ -470,7 +526,11 @@ async def listen(ws: WebSocket, sid: str):
     try:
         auth = await asyncio.wait_for(ws.receive_json(), 5)
         s = await worker(authorized, sid, digest(auth["device"]), True)
-        if not voice.key() or auth["seq"] != len(s["turns"]):
+        if (
+            not voice.key()
+            or auth["seq"] != len(s["turns"])
+            or auth.get("revision", s["version"]) != s["version"]
+        ):
             raise ValueError
         limit("stt:" + sid, 15)
         seconds = s["deadline"] - now()

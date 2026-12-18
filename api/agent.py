@@ -10,8 +10,10 @@ from typing import Literal, TypedDict
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from . import dialogue
+
 log = logging.getLogger("uvicorn.error")
-VERSION = "evidence-2.0"
+VERSION = "dialogue-3.0"
 MODEL = "evon-v3.5"
 GROQ_MODEL = "openai/gpt-oss-20b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -51,6 +53,12 @@ class Finding(BaseModel):
 
 class State(TypedDict, total=False):
     model_enabled: bool
+    role: str
+    level: str
+    adaptive: bool
+    next_criterion: dict | None
+    depth: int
+    minutes: int
     criterion: dict
     question: str
     answer: str
@@ -147,9 +155,12 @@ def validate(raw, answer, model=MODEL):
     return dict(**item.model_dump(), source=model)
 
 
-async def model_json(instruction, payload, key):
+async def model_json(instruction, payload, key, *, planning=False):
     try:
-        async with asyncio.timeout(4.8), httpx.AsyncClient() as client:
+        async with (
+            asyncio.timeout(8.0 if planning else 5.4),
+            httpx.AsyncClient() as client,
+        ):
             messages = [
                 {"role": "system", "content": instruction},
                 {"role": "user", "content": json.dumps(payload)},
@@ -165,7 +176,7 @@ async def model_json(instruction, payload, key):
                     "messages": messages,
                     "temperature": 0.1,
                     "reasoning_effort": "low" if groq else "none",
-                    "max_tokens": 1100 if groq else 320,
+                    "max_tokens": 2400 if planning else 1400 if groq else 600,
                     "response_format": {"type": "json_object"},
                 },
             )
@@ -207,9 +218,28 @@ async def extract(state, key):
     payload = {
         k: state.get(k) for k in ("criterion", "question", "answer", "prior", "memory")
     }
+    instruction = SYSTEM
+    adaptive = state.get("adaptive") and not dialogue.unsafe(answer)
+    if adaptive:
+        instruction += dialogue.DIRECTION
+        payload.update(
+            {
+                field: state.get(field)
+                for field in ("role", "level", "next_criterion", "depth")
+            }
+        )
     try:
-        data, model = await model_json(SYSTEM, payload, key)
-        return validate(data, answer, model)
+        data, model = await model_json(instruction, payload, key)
+        if not isinstance(data, dict):
+            raise TypeError("Invalid turn")
+        fields = {
+            k: v for k, v in data.items() if k not in {"anchor", "deeper", "transition"}
+        }
+        finding = validate(fields, answer, model)
+        if adaptive:
+            finding["_deeper"] = dialogue.grounded(state, data)
+            finding["_transition"] = dialogue.grounded(state, data, advance=True)
+        return finding
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         # Never log response bodies, transcripts or credentials.
@@ -306,8 +336,16 @@ def command(answer):
     text = re.sub(r"^(?:sorry |excuse me |hey |um |uh )+", "", text)
     text = re.sub(r"^(?:(?:can|could|would) you |please |just )+", "", text)
     text = re.sub(r" (?:please|for me|once more)$", "", text)
+    if (
+        re.fullmatch(
+            r"(?:(?:hi|hello|hey|okay|ok|yeah|yes|yep|sure|right|hmm|huh|uh|um|alright|thank you|thanks|go ahead|i am ready|i'm ready|hear me|can you hear me|i can hear you|good (?:morning|evening|afternoon))\s*){1,4}",
+            text,
+        )
+        or not text
+    ):
+        return "ready"
     if REPEAT.fullmatch(text) or re.fullmatch(
-        r"(?:repeat (?:that question|the last part)|say (?:that|it) (?:once more|again)|i (?:didn't|did not) (?:hear|catch) (?:it|that))",
+        r"(?:repeat (?:that question|the last part|your question|the question again)|come again|say (?:that|it) (?:once more|again)|i (?:didn't|did not) (?:hear|catch) (?:it|that))",
         text,
     ):
         return "repeat"
@@ -317,7 +355,7 @@ def command(answer):
     ):
         return "think"
     if re.fullmatch(
-        r"(?:clarify|rephrase|explain|simplify)(?: that| this| it| the question| the prompt| that question)?|what do you mean(?: by that)?",
+        r"(?:clarify|rephrase|explain|simplify|reword)(?: that| this| it| the question| the prompt| that question)?|what do you mean(?: by that)?",
         text,
     ):
         return "clarify"
@@ -326,6 +364,12 @@ def command(answer):
 
 def clarification(s):
     criterion = s["criteria"][s["index"]]
+    if s.get("adaptive"):
+        if s["followup"]:
+            return "Think of one concrete step you would take. " + s.get(
+                "base_prompt", s["prompt"]
+            )
+        return "Let me put that another way. " + criterion["probe"]
     if s["followup"]:
         return (
             "Build on your previous answer. Walk me through one concrete example. "
@@ -349,17 +393,17 @@ def clarification(s):
 # Keep follow-ups grounded in concrete technical claims and pre-reviewed scenarios.
 SCENARIOS = [
     (
-        r"payment|checkout|idempoten|retri|retry|duplicate",
+        r"payment|checkout|charge|billing",
         r"\bredis\b",
         "Suppose Redis loses the key after the charge succeeds. How would a retry avoid charging the customer twice?",
     ),
     (
-        r"payment|checkout|idempoten|retri|retry|duplicate",
+        r"payment|checkout|charge|billing",
         r"unique|constraint|transaction|idempoten",
         "Two requests arrive together and the first worker crashes after charging the card. What will the second request see?",
     ),
     (
-        r"payment|checkout|retri|retry|duplicate",
+        r"payment|checkout|charge|billing",
         r"queue|kafka|event",
         "The consumer charges the card but crashes before acknowledging the message. What happens on redelivery?",
     ),
@@ -402,7 +446,7 @@ SCENARIOS = [
 
 
 def scenario(s):
-    if CONTROL.search(s["answer"]):
+    if CONTROL.search(s["answer"]) or dialogue.unsafe(s["answer"]):
         return None
     topic = s["criterion"].get("name", "") + " " + s.get("question", "")
     for context, claim, question in SCENARIOS:
@@ -424,6 +468,14 @@ def route(s: State):
     reason = (
         "Follow-up complete"
         if s["followup"]
+        and not (
+            s.get("adaptive")
+            and s.get("depth") == 1
+            and s.get("minutes", 0) >= 8
+            and s["seconds"] >= 55 + 45 * s["left"]
+            and f["level"] == "partial"
+            and f.get("_deeper")
+        )
         else "Skipped"
         if SKIP.fullmatch(s["answer"])
         else "Time reserved for remaining topics"
@@ -433,7 +485,29 @@ def route(s: State):
         else ""
     )
     if reason:
-        return {"action": "advance", "next_question": "", "reasoning": reason}
+        return {
+            "action": "advance",
+            "next_question": f.get("_transition", ""),
+            "reasoning": reason,
+        }
+    if s.get("adaptive"):
+        if f.get("_deeper"):
+            return {
+                "action": "probe",
+                "next_question": f["_deeper"],
+                "reasoning": "Follow up on a detail in the answer",
+            }
+        # The approved probe stays on topic even if the model or a grounding check fails.
+        fallback = s["criterion"]["probe"]
+        if fallback in s["question"]:
+            fallback = (
+                "Can you walk me through a concrete example of how you would do that?"
+            )
+        return {
+            "action": "probe",
+            "next_question": fallback,
+            "reasoning": "Ask for more detail on this topic",
+        }
     specific = scenario(s)
     if specific:
         return {
@@ -441,7 +515,7 @@ def route(s: State):
             "next_question": specific,
             "reasoning": "Test a failure case for the proposed approach",
         }
-    # No model-authored speech. Only the approved role questions and these prompts can play.
+    # Keep the original fixed-question workflow for existing invitations.
     prompts = {
         "mechanism": s["criterion"]["probe"],
         "validation": "How would you test that approach, and what result would make you reconsider it?",

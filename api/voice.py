@@ -133,7 +133,9 @@ async def pcm_blocks(prompt):
 
 
 def proof(s, answer):
-    msg = json.dumps([s["id"], len(s["turns"]), answer], ensure_ascii=False).encode()
+    msg = json.dumps(
+        [s["id"], len(s["turns"]), s.get("version"), answer], ensure_ascii=False
+    ).encode()
     return hmac.new(s["seal"].encode(), msg, hashlib.sha256).hexdigest()
 
 
