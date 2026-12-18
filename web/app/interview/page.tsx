@@ -23,10 +23,14 @@ type Preview = {
   gnani: boolean;
   started: boolean;
   evaluator: string;
+  adaptive?: boolean;
+  topics?: string[];
 };
 type Session = Preview & {
   phase: string;
   seq: number;
+  revision: number;
+  topic: string;
   last: string;
   alias: string;
   index: number;
@@ -35,7 +39,7 @@ type Session = Preview & {
   remaining: number;
   history: { question: string; answer: string }[];
   repeat?: boolean;
-  repair?: "repeat" | "think" | "clarify";
+  repair?: "repeat" | "think" | "clarify" | "echo" | "ready";
 };
 type Endpoint = { sid: string; invite: string; device: string };
 export default function Interview() {
@@ -127,18 +131,27 @@ export default function Interview() {
       setStatus("Complete");
       return;
     }
+    if (s.repair === "echo")
+      warn("I heard my own question. Try headphones and continue when ready.");
+    if (s.repair === "ready")
+      warn("I’m here. Take your time with this question.");
     if (s.repair === "think")
       warn("Take a moment. The timer is still running. Continue when ready.");
     if (audio.current) {
       audio.current.setManual(manualRef.current);
-      void audio.current.ask(s.prompt, s.seq, s.repair);
+      void audio.current.ask(s.prompt, s.seq, s.repair, s.revision);
     } else setStatus("Text mode");
   }
   async function sync() {
     const { device } = endpoint.current;
     const s = await request<Session>(path(), device);
     const pending = JSON.parse(sessionStorage.getItem(cache()) || "null");
-    if (pending && s.phase !== "Completed" && pending.seq === s.seq) {
+    if (
+      pending &&
+      s.phase !== "Completed" &&
+      pending.seq === s.seq &&
+      (pending.revision == null || pending.revision === s.revision)
+    ) {
       const result = await request<Session>(path() + "/reply", device, pending);
       sessionStorage.removeItem(cache());
       accept(result);
@@ -162,6 +175,7 @@ export default function Interview() {
       ...u,
       ...metrics.current,
       seq: live.current.seq,
+      revision: live.current.revision,
       uid: crypto.randomUUID(),
     };
     sessionStorage.setItem(cache(), JSON.stringify(payload));
@@ -377,9 +391,21 @@ export default function Interview() {
                 {info.minutes} minutes<span>·</span>
                 {info.count} topics<span>·</span>English
               </div>
+              {info.topics && (
+                <ol className="interview-path" aria-label="Interview topics">
+                  {info.topics.map((name, i) => (
+                    <li key={i}>
+                      {i + 1} · {name}
+                    </li>
+                  ))}
+                </ol>
+              )}
               <p>
-                You’ll speak with an AI interviewer. It may ask a follow-up. You
-                can interrupt, ask it to repeat, say “skip”, or switch to
+                You’ll speak with an AI interviewer.{" "}
+                {info.adaptive
+                  ? "Start with a project you know well. I’ll follow up on your answers."
+                  : "It may ask a follow-up."}{" "}
+                You can interrupt, ask it to repeat, say “skip”, or switch to
                 typing. Your time continues if you disconnect.
               </p>
               <div className="info hint">
@@ -390,7 +416,7 @@ export default function Interview() {
                     {info.gnani
                       ? "Gnani processes speech. " +
                         info.evaluator +
-                        " processes answer text for assessment. If speech fails, your browser’s speech service may process audio."
+                        " processes answer text for questions and assessment. If speech fails, your browser’s speech service may process audio."
                       : "Voice uses your browser’s speech service, which may process audio remotely. A human reviews your answers."}{" "}
                     Turnwise stores transcripts and timing for the recruiter for
                     up to 7 days. It does not save raw audio. Use fictional
@@ -506,13 +532,14 @@ export default function Interview() {
                   )}
                 />
               </div>
+              <p className="current-skill">{room.topic}</p>
               <h2 aria-live="polite">{room.prompt}</h2>
               <small>
                 AI interviewer ·{" "}
                 {spoken
                   ? manual
                     ? "Send when ready · A pause will not submit your answer"
-                    : "Pause to send · Say “repeat”, “clarify” or “let me think”"
+                    : "Just speak. I’ll wait when you pause. Say “repeat”, “clarify” or “skip”."
                   : "Type your answer below"}
               </small>
               {spoken && (
@@ -584,7 +611,8 @@ export default function Interview() {
                         audio.current?.ask(
                           room.prompt,
                           room.seq,
-                          room.repair === "clarify" ? "clarify" : "repeat",
+                          "repeat",
+                          room.revision,
                         );
                     }}
                   >
@@ -612,7 +640,8 @@ export default function Interview() {
                       audio.current?.ask(
                         room.prompt,
                         room.seq,
-                        room.repair === "clarify" ? "clarify" : "repeat",
+                        "repeat",
+                        room.revision,
                       );
                     }
                   }}

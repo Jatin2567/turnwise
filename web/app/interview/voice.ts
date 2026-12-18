@@ -230,7 +230,7 @@ export class Duplex {
       this.cb.warn("Microphone busy. Switch to text or retry.");
     }
   }
-  private listen(seq: number, epoch: number, attempt = 0) {
+  private listen(seq: number, epoch: number, attempt = 0, revision?: number) {
     if (this.epoch !== epoch) return;
     if (!this.useGnani || this.fallback) {
       this.browser(epoch);
@@ -252,7 +252,7 @@ export class Duplex {
       if (!connected) socket.close();
     }, 8500);
     socket.onopen = () =>
-      socket.send(JSON.stringify({ device: this.device, seq }));
+      socket.send(JSON.stringify({ device: this.device, seq, revision }));
     socket.onmessage = (e) => {
       if (epoch !== this.epoch || this.ws !== socket) return;
       const event = JSON.parse(e.data);
@@ -324,7 +324,7 @@ export class Duplex {
           "Audio connection lost. Please repeat any unfinished answer when listening resumes.",
         );
         setTimeout(
-          () => this.listen(seq, epoch, attempt + 1),
+          () => this.listen(seq, epoch, attempt + 1, revision),
           600 * (attempt + 1),
         );
       } else {
@@ -338,16 +338,16 @@ export class Duplex {
       }
     };
   }
-  async ask(prompt: string, seq: number, repair = "") {
+  async ask(prompt: string, seq: number, repair = "", revision?: number) {
     this.pause();
     const epoch = this.epoch,
       start = performance.now(),
       previousEnd = repair ? 0 : this.endMark;
     this.lastSpeech = 0;
     this.endMark = 0;
-    this.talking = repair !== "think";
+    this.talking = repair !== "think" && repair !== "echo";
     this.cb.status(this.talking ? "Preparing audio" : "Listening");
-    this.listen(seq, epoch);
+    this.listen(seq, epoch, 0, revision);
     if (!this.talking) return;
     let began = false;
     const current = () => epoch === this.epoch && this.talking;
@@ -381,13 +381,22 @@ export class Duplex {
             this.room +
             "/audio?seq=" +
             seq +
-            "&streaming=true&clarify=" +
-            (repair === "clarify"),
+            "&streaming=true" +
+            (revision == null ? "" : "&revision=" + revision),
           {
             headers: { Authorization: "Bearer " + this.device },
             signal: controller.signal,
           },
         );
+        if (!current()) return;
+        if (res.status === 409 || res.status === 410) {
+          this.pause();
+          this.cb.status("Question changed");
+          this.cb.warn(
+            "This question changed in another tab. Refresh to resume the saved interview.",
+          );
+          return;
+        }
         if (!res.ok || !res.body) throw new Error();
         const reader = res.body.getReader(),
           ctx = this.ctx!;
