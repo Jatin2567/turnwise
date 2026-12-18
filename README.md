@@ -2,6 +2,10 @@
 
 A structured first-round AI voice interviewer. A recruiter chooses technical questions and evidence criteria, shares one invitation, and checks each finding against the candidate’s exact words. A person makes and records the hiring decision.
 
+[Open the demo](https://turnwise-jatin-ega4.onrender.com/) · [Architecture](https://turnwise-jatin-ega4.onrender.com/architecture/) · [Service checks](https://turnwise-jatin-ega4.onrender.com/api/health)
+
+The free service can take a moment to wake up. For an interview use a browser with microphone access and headphones. The candidate invitation is single-use, so share the workspace URL with reviewers who want to try both sides.
+
 ## Try a screen
 
 1. Open the workspace and expand the three example criteria. Edit the role, time limit, questions, probes or rubric. Create a fresh link for each candidate.
@@ -29,14 +33,14 @@ Open http://localhost:8000. Build the web export before starting the server. For
 ## Design
 
 - Next.js and TypeScript use an AudioWorklet to send 1,024-byte PCM frames to FastAPI. [Prisma v3](https://docs.gnani.ai/api/STT/stt-websocket) transcribes each utterance. [Timbre v3](https://docs.gnani.ai/api/TTS/tts-inference) speaks one short question at a time. Server-side credentials never enter the browser. On failure the UI discloses browser speech fallback. Speech recognition support varies. Text mode remains available.
-- A LangGraph workflow extracts evidence using [Evon](https://docs.gnani.ai/api/LLM/chat-completions) and selects a bounded probe or advances. No model controls the timer or hiring decision. The model sees no display name field. A verbatim span check rejects invented citations, but cannot establish technical correctness. A reviewer should read the complete answer. Prompt-injection pattern checks are an additional signal, not a guarantee.
+- A LangGraph workflow extracts evidence using Groq GPT-OSS 20B when GROQ_API_KEY is set, otherwise [Evon](https://docs.gnani.ai/api/LLM/chat-completions) and selects a bounded probe or advances. No model controls the timer or hiring decision. The model sees no display name field. A verbatim span check rejects invented citations, but cannot establish technical correctness. A reviewer should read the complete answer. Prompt-injection pattern checks are an additional signal, not a guarantee.
 - A server signature binds a Prisma result to its question and session. Typed and browser-sourced text remain unverified. Neither signature nor voice proves identity. No facial, sentiment, accent or personality analysis.
 - Each turn has an ID and sequence number. The application saves a new document version only if the previous version still matches. Network retries resume the last committed state, including the original deadline. Partial speech is transient. Say it again after a disconnection. An acknowledged turn is never replayed as the next answer.
 - Timing includes provider STT latency where reported, client playback preparation, and server agent processing. Each report covers only that session. There is no claim of 10,000 tested users.
 
 ## Running the public demo
 
-The Render Blueprint provisions one free Singapore web service and one free PostgreSQL database with external connections disabled. Add GNANI_API_KEY as a private web service environment variable in Render. It is managed outside the Blueprint. The on-boot check uses a short synthetic sentence for TTS and STT and a sample technical answer for the model. Without a working key, unassessed answers stay in manual review. A successful health HTTP status reports database readiness only. Inspect the individual checks and perform a real interview before a demo.
+The Render Blueprint provisions one free Singapore web service and one free PostgreSQL database with external connections disabled. Set GNANI_API_KEY for speech and optionally GROQ_API_KEY for assessment as private service variables outside the Blueprint. The demo keeps Prisma and Timbre for speech and selects Groq for text because access to the Evon endpoint returned HTTP 403. An unavailable model can surface a clearly labelled transcript match. It cannot award a rating. The on-boot check uses a short synthetic sentence for TTS and STT and a sample technical answer for the model. Without a working key, unassessed answers stay in manual review. A successful health HTTP status reports database readiness only. Inspect the individual checks and perform a real interview before a demo.
 
 To bound exposure on a shared account, the demo reserves up to 3,600 STT connection seconds, 24,000 TTS characters and 180 assessment calls per UTC day across sessions. The STT budget reserves up to 90 seconds per connection, even if the answer ends sooner. Boot checks are separate. These are application limits, not a billing guarantee. Set provider-side limits too.
 
