@@ -142,3 +142,37 @@ test("a stale speech-start cannot strand a draft or submit it without approval",
   assert.equal(sent[0].answer, "First part");
   delete window.confirm;
 });
+
+test("the voice request follows the visible question revision and drops stale audio", async () => {
+  const { voice, events } = session();
+  const calls = [];
+  voice.useGnani = true;
+  voice.listen = (...args) => calls.push(args);
+  const prev = global.fetch;
+  let url;
+  try {
+    global.fetch = async (path) => {
+      url = path;
+      return new Response(null, { status: 409 });
+    };
+    await voice.ask("What did you implement?", 2, "clarify", 6);
+    assert.equal(calls[0][3], 6);
+    assert.match(url, /seq=2&streaming=true&revision=6/);
+    assert.equal(voice.talking, false);
+    assert.equal(voice.sources.size, 0);
+    assert.ok(events.includes("Question changed"));
+  } finally {
+    global.fetch = prev;
+  }
+});
+test("a normal voice answer sends once without pressing a button", async () => {
+  const { voice, sent } = session();
+  voice.receive({
+    method: "gnani",
+    answer: "I streamed each audio frame to the server.",
+    signature: "last",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 810));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].signature, "last");
+});
