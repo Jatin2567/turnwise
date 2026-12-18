@@ -114,6 +114,8 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             content=b"no speech",
             request=httpx.Request("POST", "https://provider.invalid/"),
         )
-        with patch.object(httpx.AsyncClient, "post", return_value=bad):
-            with self.assertRaises(ValueError):
-                await voice.speak("Example prompt")
+        with (
+            patch.object(httpx.AsyncClient, "post", return_value=bad),
+            self.assertRaises(ValueError),
+        ):
+            await voice.speak("Example prompt")

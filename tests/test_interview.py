@@ -2,9 +2,10 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
+
 from fastapi.testclient import TestClient
 
-from api import db, agent, voice
+from api import agent, db, voice
 from api.main import app
 
 topic = {
@@ -114,12 +115,12 @@ class Product(unittest.TestCase):
         self.assertIn("instruction", t["finding"]["note"])
 
     def test_citations(self):
-        f = dict(
-            level="supported",
-            quote="This was invented",
-            note="The answer identifies a mechanism.",
-            probe="tradeoff",
-        )
+        f = {
+            "level": "supported",
+            "quote": "This was invented",
+            "note": "The answer identifies a mechanism.",
+            "probe": "tradeoff",
+        }
         self.assertEqual(agent.validate(f, reply["answer"])["level"], "unreviewed")
         f["quote"] = "add an index"
         self.assertEqual(agent.validate(f, reply["answer"])["level"], "supported")
