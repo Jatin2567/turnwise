@@ -1,0 +1,693 @@
+"use client";
+import { useState, useEffect } from "react";
+import {
+  ArrowUpRight,
+  ArrowRight,
+  AudioLines,
+  Check,
+  ChevronDown,
+  CirclePlus,
+  Clock3,
+  ClipboardList,
+  Copy,
+  FileText,
+  Link2,
+  Trash2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  LockKeyhole,
+  Mic,
+  X,
+} from "lucide-react";
+import {
+  Header,
+  Wave,
+  id,
+  request,
+  clock,
+  type Health,
+  type Screen,
+  type Criterion,
+} from "./shared";
+
+const defaults: Criterion[] = [
+  {
+    name: "API reliability",
+    question:
+      "A checkout request times out after the payment succeeds. How would you make the retry safe?",
+    probe:
+      "Where would you store the request key, and what happens if two requests race?",
+    rubric:
+      "Identifies duplicate side effects, explains an atomic safeguard and tests concurrent retries.",
+  },
+  {
+    name: "React state",
+    question:
+      "A search box sometimes shows results from the previous query. How would you investigate and fix that?",
+    probe: "How would you reproduce two responses arriving in reverse order?",
+    rubric:
+      "Connects out-of-order responses to stale state, proposes cancellation or a request guard and a test.",
+  },
+  {
+    name: "AI evaluation",
+    question:
+      "A support assistant answers confidently but cites the wrong document. How would you measure and reduce that error?",
+    probe:
+      "What would a failing test case look like, and how would you check the fix?",
+    rubric:
+      "Separates retrieval and generation errors, verifies citations and describes a repeatable evaluation set.",
+  },
+];
+const when = (stamp: number) =>
+  new Date(stamp * 1000).toLocaleString("en-GB", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+const url = (s: Screen) =>
+  location.origin + "/interview/#" + s.id + "." + s.invite;
+const labels: Record<string, string> = {
+  supported: "Supported",
+  partial: "Partial evidence",
+  concern: "Check accuracy",
+  unreviewed: "Needs review",
+};
+function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
+  const [reason, setReason] = useState(""),
+    [decision, setDecision] = useState("Revisit"),
+    [error, setError] = useState("");
+  const samples = s.turns.map((t) => t.agent_ms).sort((a, b) => a - b);
+  const latency = samples.length
+    ? samples[Math.ceil(samples.length * 0.95) - 1] + " ms"
+    : "—";
+  const speech = s.turns.flatMap((t) =>
+    t.recognition_ms === null ? [] : [t.recognition_ms],
+  );
+  const play = s.turns.flatMap((t) =>
+    t.playback_ms === null ? [] : [t.playback_ms],
+  );
+  const mean = (a: number[]) =>
+    a.length
+      ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) + " ms"
+      : "—";
+  const latest = s.reviews.at(-1);
+  return (
+    <div className="columns">
+      <section>
+        <div className="row between">
+          <h2>Interview evidence</h2>
+          <span className="badge">{s.turns.length} answers</span>
+        </div>
+        <p>
+          Open any answer to check the exact wording and how it was captured.
+        </p>
+        {s.criteria.map((c, i) => {
+          const answers = s.turns.filter((t) => t.topic === i);
+          return (
+            <article className="panel evidence" key={i}>
+              <div className="row">
+                <span className="number">0{i + 1}</span>
+                <h3>{c.name}</h3>
+              </div>
+              <p>{c.rubric}</p>
+              {!answers.length && (
+                <div className="hint">
+                  No answer recorded. Leave this criterion unrated.
+                </div>
+              )}
+              {answers.map((t) => (
+                <div className="finding" key={t.uid}>
+                  <div className="row between">
+                    <span className={"badge " + t.finding.level}>
+                      {labels[t.finding.level]}
+                    </span>
+                    <small>
+                      {clock(t.at)} · {t.followup ? "Probe" : "Core question"}
+                    </small>
+                  </div>
+                  <p className="question">{t.question}</p>
+                  {t.finding.quote && (
+                    <blockquote>“{t.finding.quote}”</blockquote>
+                  )}
+                  <p>{t.finding.note}</p>
+                  <details open={!t.finding.quote}>
+                    <summary>
+                      <FileText />
+                      Full answer ·{" "}
+                      {t.method === "gnani"
+                        ? "Prisma verified segment"
+                        : t.method === "browser"
+                          ? "Browser speech · unverified"
+                          : "Typed · unverified"}
+                    </summary>
+                    <p className="original">{t.answer}</p>
+                  </details>
+                  <small>
+                    {t.finding.source} · {t.agent_ms} ms
+                  </small>
+                </div>
+              ))}
+            </article>
+          );
+        })}
+      </section>
+      <aside>
+        <div className="panel">
+          <h3>Hiring team decision</h3>
+          <p>
+            Weigh the evidence yourself. Treat missing or mistranscribed answers
+            as gaps.
+          </p>
+          {latest && (
+            <div className="hint">
+              <b>{latest.decision}</b>
+              <br />
+              {latest.reason}
+            </div>
+          )}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                onUpdate(
+                  await request(
+                    "screens/" + s.id + "/review",
+                    id("workspace"),
+                    { decision, reason },
+                  ),
+                );
+                setReason("");
+                setError("");
+              } catch (e: any) {
+                setError(e.message);
+              }
+            }}
+          >
+            <div className="pills">
+              {["Advance", "Revisit", "Reject"].map((x) => (
+                <button
+                  type="button"
+                  className={decision === x ? "selected" : ""}
+                  onClick={() => setDecision(x)}
+                  key={x}
+                >
+                  {x}
+                </button>
+              ))}
+            </div>
+            <textarea
+              required
+              minLength={5}
+              maxLength={1200}
+              aria-label="Reason"
+              placeholder="Which answer informed your decision?"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+            />
+            <button className="primary full">Save decision</button>
+            {error && <p role="alert">{error}</p>}
+          </form>
+          {s.reviews.length > 0 && (
+            <details>
+              <summary>Decision history</summary>
+              {s.reviews.map((r, i) => (
+                <p key={i}>
+                  {when(r.time)} · {r.decision} · {r.reason}
+                </p>
+              ))}
+            </details>
+          )}
+        </div>
+        <div className="panel">
+          <h3>Conversation quality</h3>
+          <dl>
+            {[
+              ["Consent recorded", when(s.start)],
+              [
+                "Topics answered",
+                new Set(s.turns.map((t) => t.topic)).size +
+                  " / " +
+                  s.criteria.length,
+              ],
+              [
+                "Verified quotes",
+                s.turns.filter((t) => t.finding.quote).length,
+              ],
+              ["Agent p95", latency],
+              ["Mean STT latency", mean(speech)],
+              ["Mean playback start", mean(play)],
+              [
+                "Interruptions",
+                s.turns.reduce((a, b) => a + b.interruptions, 0),
+              ],
+              ["Reconnects", s.turns.reduce((a, b) => a + b.reconnects, 0)],
+            ].map(([k, v]) => (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+          <small>
+            Timing samples come from submitted turns. A dash means no
+            measurement was available.
+          </small>
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+export default function Workspace() {
+  const [mode, setMode] = useState("new"),
+    [role, setRole] = useState("Full-Stack + AI Engineer"),
+    [minutes, setMinutes] = useState(5),
+    [criteria, setCriteria] = useState(defaults),
+    [active, setActive] = useState(-1);
+  const [list, setList] = useState<Screen[]>([]),
+    [selected, select] = useState<Screen | null>(null),
+    [health, setHealth] = useState<Health>(),
+    [err, setErr] = useState(""),
+    [copied, setCopied] = useState(false),
+    [loading, setLoading] = useState(false);
+  async function refresh() {
+    try {
+      const data = await request<Screen[]>("screens", id("workspace"));
+      setList(data);
+      select((old) => data.find((x) => x.id === old?.id) || null);
+      setHealth(await request("health", ""));
+      setErr("");
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  }
+  useEffect(() => {
+    refresh();
+    const sync = () => {
+      if (!document.hidden) refresh();
+    };
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, []);
+  function change(m: string, s: Screen | null = null) {
+    setMode(m);
+    select(s);
+    setCopied(false);
+    setErr("");
+    window.scrollTo(0, 0);
+  }
+  async function create() {
+    setLoading(true);
+    try {
+      const s = await request<Screen>("screens", id("workspace"), {
+        role,
+        minutes,
+        criteria,
+      });
+      setList([s, ...list]);
+      change("list", s);
+    } catch (e: any) {
+      setErr(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+  const ready =
+    role.trim().length > 1 &&
+    criteria.every(
+      (c) =>
+        c.name.trim().length > 1 &&
+        c.question.trim().length >= 8 &&
+        c.probe.trim().length >= 8 &&
+        c.rubric.trim().length >= 6,
+    );
+  const pending = selected?.phase === "Invited";
+  return (
+    <>
+      <Header />
+      <main>
+        <div className="tabs">
+          <button
+            className={mode === "new" ? "current" : ""}
+            onClick={() => change("new")}
+          >
+            <CirclePlus />
+            New interview
+          </button>
+          <button
+            className={mode === "list" ? "current" : ""}
+            onClick={() => {
+              change("list");
+              refresh();
+            }}
+          >
+            <ClipboardList />
+            Interviews <span>{list.length}</span>
+          </button>
+        </div>
+        {err && (
+          <div className="alert" role="alert">
+            {err} <button onClick={refresh}>Retry</button>
+          </div>
+        )}
+        {mode === "new" ? (
+          <>
+            <h1>Set up an interview</h1>
+            <p className="lead">
+              Choose the questions and define what a good answer should cover.
+            </p>
+            <div className="columns">
+              <section className="panel setup">
+                <div className="fields">
+                  <label>
+                    Role
+                    <input
+                      value={role}
+                      maxLength={85}
+                      onChange={(e) => setRole(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Time limit
+                    <select
+                      value={minutes}
+                      onChange={(e) => setMinutes(+e.target.value)}
+                    >
+                      {[2, 3, 5, 8, 10, 12].map((n) => (
+                        <option key={n} value={n}>
+                          {n} minutes
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="rule" />
+                <div className="row between">
+                  <h3>Evaluation criteria</h3>
+                  <small>{criteria.length} of 5</small>
+                </div>
+                <p>
+                  Expand a topic to edit the question, follow-up and rubric.
+                </p>
+                {criteria.map((c, i) => (
+                  <div
+                    className={"topic " + (active === i ? "expanded" : "")}
+                    key={i}
+                  >
+                    <button
+                      aria-expanded={active === i}
+                      className="topicHeader"
+                      onClick={() => setActive(active === i ? -1 : i)}
+                    >
+                      <span className="number">0{i + 1}</span>
+                      <span>{c.name || "New criterion"}</span>
+                      <ChevronDown />
+                    </button>
+                    {active === i && (
+                      <div className="editor">
+                        {(["name", "question", "probe", "rubric"] as const).map(
+                          (k, j) => {
+                            const attrs = {
+                              value: c[k],
+                              maxLength: [65, 340, 260, 300][j],
+                              onChange: (
+                                e: React.ChangeEvent<
+                                  HTMLInputElement | HTMLTextAreaElement
+                                >,
+                              ) =>
+                                setCriteria(
+                                  criteria.map((old, index) =>
+                                    i === index
+                                      ? { ...old, [k]: e.target.value }
+                                      : old,
+                                  ),
+                                ),
+                            };
+                            return (
+                              <label key={k}>
+                                {
+                                  [
+                                    "Topic",
+                                    "Opening question",
+                                    "Follow-up for a vague answer",
+                                    "Evidence to look for",
+                                  ][j]
+                                }
+                                {j === 0 ? (
+                                  <input {...attrs} />
+                                ) : (
+                                  <textarea {...attrs} />
+                                )}
+                              </label>
+                            );
+                          },
+                        )}
+                        <button
+                          disabled={criteria.length === 1}
+                          className="danger"
+                          onClick={() => {
+                            setCriteria(criteria.filter((_, j) => j !== i));
+                            setActive(-1);
+                          }}
+                        >
+                          <Trash2 />
+                          Remove topic
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {criteria.length < 5 && (
+                  <button
+                    className="link add"
+                    onClick={() => {
+                      setCriteria([
+                        ...criteria,
+                        { name: "", question: "", probe: "", rubric: "" },
+                      ]);
+                      setActive(criteria.length);
+                    }}
+                  >
+                    <CirclePlus />
+                    Add criterion
+                  </button>
+                )}
+              </section>
+              <aside>
+                <div className="panel preview">
+                  <div className="cover">
+                    <div className="row between">
+                      <span className="overline">Candidate preview</span>
+                      <AudioLines />
+                    </div>
+                    <Wave />
+                    <h2>{role || "Your role"}</h2>
+                    <div className="row meta">
+                      <Clock3 />
+                      {minutes} min<span>·</span>
+                      <Mic />
+                      {criteria.length} topics<span>·</span>English
+                    </div>
+                  </div>
+                  <div className="pad">
+                    <div className="info">
+                      <ShieldCheck />
+                      <div>
+                        <b>Consent before recording</b>
+                        <p>
+                          Candidates can interrupt, switch to text or resume in
+                          the same browser.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      disabled={!ready || loading}
+                      className="primary full"
+                      onClick={create}
+                    >
+                      <Link2 />
+                      {loading ? "Creating…" : "Create interview link"}
+                      <ArrowRight />
+                    </button>
+                    <small className="center">
+                      One candidate per link · Expires in 7 days
+                    </small>
+                  </div>
+                </div>
+                <details className="service">
+                  <summary>
+                    <span
+                      className={"dot " + (health?.gnani ? "online" : "")}
+                    />
+                    {health
+                      ? health.gnani
+                        ? "Gnani voice configured"
+                        : "Browser voice fallback"
+                      : "Checking services…"}
+                    <ChevronDown />
+                  </summary>
+                  {health && (
+                    <p>
+                      {health.database} · {health.agent}
+                      <br />
+                      {Object.entries(health.checks)
+                        .map(([k, v]) => k + " " + v)
+                        .join(" · ")}
+                    </p>
+                  )}
+                </details>
+              </aside>
+            </div>
+          </>
+        ) : selected ? (
+          <>
+            <button className="link" onClick={() => change("list")}>
+              ← All interviews
+            </button>
+            <h1>{selected.alias || "Interview link ready"}</h1>
+            <p className="lead">
+              {selected.role} · {selected.phase} · {selected.minutes} min
+            </p>
+            {selected.phase === "Completed" ? (
+              <Review
+                s={selected}
+                onUpdate={(s) => {
+                  select(s);
+                  refresh();
+                }}
+              />
+            ) : (
+              <section className="panel share">
+                {pending ? (
+                  <>
+                    <h3>Share the private invitation</h3>
+                    <p>
+                      Anyone with the link can start this interview once. Use a
+                      separate invitation for each person.
+                    </p>
+                    <input
+                      readOnly
+                      value={url(selected)}
+                      onFocus={(e) => e.target.select()}
+                      aria-label="Interview link"
+                    />
+                    <div className="row wrap">
+                      <button
+                        className="primary"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(url(selected));
+                            setCopied(true);
+                          } catch {
+                            setErr(
+                              "Select the invitation and copy it manually.",
+                            );
+                          }
+                        }}
+                      >
+                        {copied ? <Check /> : <Copy />}
+                        {copied ? "Copied" : "Copy link"}
+                      </button>
+                      <a
+                        className="secondary"
+                        target="_blank"
+                        rel="noreferrer"
+                        href={url(selected)}
+                      >
+                        Open interview
+                        <ArrowUpRight />
+                      </a>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <h3>Interview in progress</h3>
+                    <p>
+                      {selected.turns.length} answers saved. The report will
+                      appear after the session ends.
+                    </p>
+                  </>
+                )}
+                <button className="link" onClick={refresh}>
+                  <RefreshCw />
+                  Check status
+                </button>
+              </section>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="row between">
+              <h1>Interviews</h1>
+              <button className="secondary" onClick={refresh}>
+                <RefreshCw />
+                Refresh
+              </button>
+            </div>
+            <p className="lead">
+              Invitations and completed interviews in this browser’s workspace.
+            </p>
+            <section className="panel list">
+              {!list.length && (
+                <div className="empty">
+                  <ClipboardList />
+                  <h3>No interviews yet</h3>
+                  <p>Create a link to invite your first candidate.</p>
+                  <button className="primary" onClick={() => change("new")}>
+                    New interview
+                  </button>
+                </div>
+              )}
+              {list.map((s) => (
+                <div className="row item" key={s.id}>
+                  <button className="row" onClick={() => change("list", s)}>
+                    <div>
+                      <h3>{s.alias || s.role}</h3>
+                      <small>
+                        {s.alias ? s.role + " · " : ""}
+                        {when(s.created)}
+                      </small>
+                    </div>
+                    <span className="badge">
+                      {s.reviews.at(-1)?.decision || s.phase}
+                    </span>
+                    <ArrowRight />
+                  </button>
+                  <button
+                    aria-label="Delete interview"
+                    onClick={async () => {
+                      if (
+                        confirm("Delete this interview and all its answers?")
+                      ) {
+                        try {
+                          await request(
+                            "screens/" + s.id,
+                            id("workspace"),
+                            undefined,
+                            "DELETE",
+                          );
+                          refresh();
+                        } catch (e: any) {
+                          setErr(e.message);
+                        }
+                      }
+                    }}
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              ))}
+            </section>
+          </>
+        )}
+        <footer>
+          <LockKeyhole />
+          Private to this browser · Demo data expires after 7 days. Please use
+          fictional details.
+        </footer>
+      </main>
+    </>
+  );
+}
