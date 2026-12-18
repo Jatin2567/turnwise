@@ -64,6 +64,52 @@ def manual(reason, probe="mechanism"):
     )
 
 
+def offline_evidence(state, reason):
+    """Surface relevant passages without issuing a technical verdict during an outage."""
+    answer = state["answer"]
+    rubric = state["criterion"].get("rubric", "")
+    words = lambda s: (
+        set(re.findall(r"[a-z]{4,}", s.lower()))
+        - {
+            "with",
+            "that",
+            "this",
+            "what",
+            "will",
+            "into",
+            "would",
+            "from",
+            "have",
+            "about",
+            "when",
+            "could",
+            "them",
+            "your",
+            "which",
+            "then",
+            "there",
+            "they",
+        }
+    )
+    target = words(rubric + " " + state["question"])
+    clauses = [
+        x.strip()[:280]
+        for x in re.split(r"(?<=[.!?])\s+", answer)
+        if len(x.strip()) >= 8
+    ]
+    best = max(clauses, key=lambda c: len(target & words(c)), default="")
+    overlap = target & words(best)
+    item = manual(reason, "failure" if len(overlap) >= 2 else "mechanism")
+    if overlap and best in answer:
+        item.update(
+            quote=best,
+            source="Transcript match",
+            note=reason
+            + " This passage shares terms with the question or rubric. Verify the reasoning yourself.",
+        )
+    return item
+
+
 def validate(raw, answer):
     item = Finding.model_validate(raw)
     if item.level == "unclear":
@@ -91,25 +137,47 @@ async def extract(state, key):
         )
     payload = {k: state[k] for k in ("criterion", "question", "answer", "prior")}
     try:
-        async with asyncio.timeout(4), httpx.AsyncClient() as client:
+        async with asyncio.timeout(6), httpx.AsyncClient() as client:
+            messages = [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": json.dumps(payload)},
+            ]
             response = await client.post(
                 BASE + "/v1/chat/completions",
-                headers={"X-API-Key-ID": key},
+                headers={"Authorization": "Bearer " + key},
                 json={
                     "model": MODEL,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM},
-                        {"role": "user", "content": json.dumps(payload)},
-                    ],
-                    "temperature": 0,
+                    "messages": messages,
+                    "temperature": 0.1,
                     "reasoning_effort": "none",
                     "max_tokens": 320,
                     "response_format": {"type": "json_object"},
                 },
             )
+            if response.status_code in (400, 404, 422):
+                # Try the account default model with a minimal, compatible payload.
+                response = await client.post(
+                    BASE + "/v1/chat/completions",
+                    headers={"X-API-Key-ID": key},
+                    json={
+                        "messages": messages,
+                        "max_tokens": 512,
+                        "enable_thinking": False,
+                    },
+                )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
+            content = (
+                content.strip().removeprefix("```json").removesuffix("```").strip()
+            )
             return validate(json.loads(content), answer)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        # Never log response bodies, transcripts or credentials.
+        log.warning("evidence_http_error status=%s", status)
+        return offline_evidence(
+            state, f"Model unavailable (HTTP {status}). Review manually."
+        )
     except (
         TimeoutError,
         httpx.HTTPError,
@@ -120,8 +188,8 @@ async def extract(state, key):
         ValidationError,
     ) as exc:
         log.warning("evidence_unavailable type=%s", type(exc).__name__)
-        return manual(
-            "Model timeout, service error or invalid response. Verify this answer manually."
+        return offline_evidence(
+            state, "Model timeout or invalid response. Verify this answer manually."
         )
 
 

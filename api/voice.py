@@ -142,4 +142,4 @@ async def probe():
         ),
         key(),
     )
-    status["evon"] = "ok" if finding["source"] != "Manual review" else "unverified"
+    status["evon"] = "ok" if finding["source"].startswith("evon-") else "unverified"
