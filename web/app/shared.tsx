@@ -17,6 +17,11 @@ export type Turn = {
   recognition_ms: number | null;
   playback_ms: number | null;
   agent_ms: number;
+  route?: string;
+  skipped?: boolean;
+  audit?: { status: string; reason: string; at?: number; earlier?: string };
+  response_ms?: number | null;
+  interruption_ms?: number | null;
   interruptions: number;
   reconnects: number;
   finding: { level: string; quote: string; note: string; source: string };

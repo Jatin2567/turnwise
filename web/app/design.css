@@ -893,3 +893,150 @@ dd {
     white-space: normal;
   }
 }
+
+.mic-check,
+.captions {
+  background: #f7f8fd;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  text-align: left;
+  padding: 16px 18px;
+  margin: 20px 0;
+}
+.mic-check button {
+  color: var(--accent);
+}
+.mic-check small {
+  display: block;
+  margin-top: 5px;
+}
+.mic-check meter {
+  width: 34%;
+  accent-color: #4ca78e;
+}
+.topic-progress {
+  display: flex;
+  gap: 6px;
+  margin: 18px auto;
+}
+.topic-progress i {
+  flex: 1;
+  height: 4px;
+  background: #e6e6f5;
+  border-radius: 5px;
+}
+.topic-progress i.filled {
+  background: #6d58df;
+}
+.captions {
+  background: #fcfcff;
+  font-size: 14px;
+}
+.captions p {
+  margin: 9px 0 0;
+  max-height: 165px;
+  overflow: auto;
+  color: #484f67;
+  white-space: pre-wrap;
+}
+.captions button {
+  margin: 14px 0 0 auto;
+}
+.manual {
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.manual input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+.audit-note {
+  padding: 12px 14px;
+  background: #f4f6fb;
+  margin: 8px 0 12px;
+  border-radius: 10px;
+  color: #4a5370;
+  font-size: 13px;
+}
+.audit-note.confirmed {
+  color: #1a6351;
+  background: #edf8f3;
+}
+.audit-note b {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.audit-note p {
+  margin: 0;
+}
+.timeline {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin: 16px 0 20px;
+}
+.timeline a {
+  font-size: 13px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: white;
+  border: 1px solid var(--border);
+  font-weight: 550;
+}
+.timeline a:hover {
+  border-color: var(--accent);
+}
+.finding:target {
+  scroll-margin-top: 22px;
+  border-color: var(--accent);
+}
+mark {
+  color: inherit;
+  background: #e7e1ff;
+  border-radius: 2px;
+}
+.capacity {
+  font-size: 12px;
+  display: block;
+  line-height: 1.7;
+  margin: 6px 0;
+}
+.audit-title {
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #595182;
+  font-weight: 650;
+}
+
+.ops {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.ops > div {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: white;
+  padding: 18px;
+}
+.ops h2 {
+  margin-top: 6px;
+}
+@media (max-width: 690px) {
+  .ops {
+    grid-template-columns: 1fr 1fr;
+  }
+  .ops > div {
+    padding: 12px;
+  }
+}

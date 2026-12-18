@@ -74,6 +74,21 @@ const labels: Record<string, string> = {
   concern: "Check accuracy",
   unreviewed: "Needs review",
 };
+function percentile(values: number[], q: number) {
+  const a = [...values].sort((x, y) => x - y);
+  return a.length ? a[Math.ceil(a.length * q) - 1] + " ms" : "—";
+}
+function Passage({ answer, quote }: { answer: string; quote: string }) {
+  const index = quote ? answer.indexOf(quote) : -1;
+  if (index < 0) return <>{answer}</>;
+  return (
+    <>
+      {answer.slice(0, index)}
+      <mark>{quote}</mark>
+      {answer.slice(index + quote.length)}
+    </>
+  );
+}
 function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
   const [reason, setReason] = useState(""),
     [decision, setDecision] = useState("Revisit"),
@@ -93,6 +108,14 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
       ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) + " ms"
       : "—";
   const latest = s.reviews.at(-1);
+  const replies = s.turns.flatMap((t) =>
+    t.response_ms == null ? [] : [t.response_ms],
+  );
+  const stops = s.turns.flatMap((t) =>
+    t.interruption_ms == null ? [] : [t.interruption_ms],
+  );
+  const pending = s.turns.some((t) => t.audit?.status === "pending");
+  const checked = s.turns.filter((t) => t.audit?.status === "confirmed").length;
   return (
     <div className="columns">
       <section>
@@ -103,6 +126,18 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
         <p>
           Open any answer to check the exact wording and how it was captured.
         </p>
+        {pending && (
+          <div role="status" className="hint">
+            Checking evidence. This report updates automatically.
+          </div>
+        )}
+        <div className="timeline" aria-label="Jump to a saved answer">
+          {s.turns.map((t, i) => (
+            <a key={t.uid} href={"#turn-" + s.turns.indexOf(t)}>
+              {clock(t.at)} · {t.followup ? "Probe" : "Q" + (t.topic + 1)}
+            </a>
+          ))}
+        </div>
         {s.criteria.map((c, i) => {
           const answers = s.turns.filter((t) => t.topic === i);
           return (
@@ -118,7 +153,11 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
                 </div>
               )}
               {answers.map((t) => (
-                <div className="finding" key={t.uid}>
+                <div
+                  className="finding"
+                  id={"turn-" + s.turns.indexOf(t)}
+                  key={t.uid}
+                >
                   <div className="row between">
                     <span className={"badge " + t.finding.level}>
                       {labels[t.finding.level]}
@@ -131,7 +170,34 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
                   {t.finding.quote && (
                     <blockquote>“{t.finding.quote}”</blockquote>
                   )}
-                  <p>{t.finding.note}</p>
+                  {(!t.audit || t.audit.status === "confirmed") && (
+                    <p>{t.finding.note}</p>
+                  )}
+                  {t.audit && (
+                    <div className={"audit-note " + t.audit.status}>
+                      <b>
+                        {t.audit.status === "confirmed" ? (
+                          <>
+                            <ShieldCheck />
+                            Quote checked · second assessment agrees
+                          </>
+                        ) : t.audit.status === "conflict" ? (
+                          "Compare with an earlier statement"
+                        ) : t.audit.status === "pending" ? (
+                          "Checking evidence"
+                        ) : (
+                          "Human review required"
+                        )}
+                      </b>
+                      {t.audit.earlier && (
+                        <blockquote>
+                          “{t.audit.earlier}” · {clock(t.audit.at || 0)}
+                        </blockquote>
+                      )}
+                      <p>{t.audit.reason}</p>
+                    </div>
+                  )}
+                  {t.route && <small>Interview logic · {t.route}</small>}
                   <details open={!t.finding.quote}>
                     <summary>
                       <FileText />
@@ -142,7 +208,9 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
                           ? "Browser speech · unverified"
                           : "Typed · unverified"}
                     </summary>
-                    <p className="original">{t.answer}</p>
+                    <p className="original">
+                      <Passage answer={t.answer} quote={t.finding.quote} />
+                    </p>
                   </details>
                   <small>
                     {t.finding.source} · {t.agent_ms} ms
@@ -206,7 +274,9 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />
-            <button className="primary full">Save decision</button>
+            <button disabled={pending} className="primary full">
+              {pending ? "Checking evidence…" : "Save decision"}
+            </button>
             {error && <p role="alert">{error}</p>}
           </form>
           {s.reviews.length > 0 && (
@@ -227,14 +297,16 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
               ["Consent recorded", when(s.start)],
               [
                 "Topics answered",
-                new Set(s.turns.map((t) => t.topic)).size +
+                new Set(s.turns.filter((t) => !t.skipped).map((t) => t.topic))
+                  .size +
                   " / " +
                   s.criteria.length,
               ],
-              [
-                "Verified quotes",
-                s.turns.filter((t) => t.finding.quote).length,
-              ],
+              ["Confirmed findings", checked + " / " + s.turns.length],
+              ["Speech to reply · p50", percentile(replies, 0.5)],
+              ["Speech to reply · p95", percentile(replies, 0.95)],
+              ["Voice timing samples", replies.length],
+              ["Stop playback · p95", percentile(stops, 0.95)],
               ["Agent p95", latency],
               ["Mean STT latency", mean(speech)],
               ["Mean playback start", mean(play)],
@@ -251,8 +323,10 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
             ))}
           </dl>
           <small>
-            Timing samples come from submitted turns. A dash means no
-            measurement was available.
+            Speech to reply estimates the time from the last loud microphone
+            frame to scheduled playback. Stop timing starts at the first loud
+            frame. Samples are saved with the next answer. A dash means no
+            sample.
           </small>
         </div>
       </aside>
@@ -272,12 +346,40 @@ export default function Workspace() {
     [err, setErr] = useState(""),
     [copied, setCopied] = useState(false),
     [loading, setLoading] = useState(false);
+  const [capacity, setCapacity] = useState<{
+    listen: number;
+    model: number;
+    speech: number;
+  }>();
+  const checking =
+    selected?.turns.some((t) => t.audit?.status === "pending") &&
+    selected?.phase === "Completed";
+  useEffect(() => {
+    if (!checking) return;
+    let alive = true;
+    const timer = setInterval(async () => {
+      try {
+        const data = await request<Screen[]>("screens", id("workspace"));
+        if (alive) {
+          setList(data);
+          select((old) => data.find((x) => x.id === old?.id) || null);
+        }
+      } catch {
+        /* Keep saved evidence visible through brief disconnects. */
+      }
+    }, 2800);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [checking, selected?.id]);
   async function refresh() {
     try {
       const data = await request<Screen[]>("screens", id("workspace"));
       setList(data);
       select((old) => data.find((x) => x.id === old?.id) || null);
       setHealth(await request("health", ""));
+      setCapacity(await request("capacity", id("workspace")));
       setErr("");
     } catch (e: any) {
       setErr(e.message);
@@ -537,6 +639,16 @@ export default function Workspace() {
                         .join(" · ")}
                     </p>
                   )}
+                  {capacity && (
+                    <small className="capacity">
+                      Demo budget remaining today (UTC)
+                      <br />
+                      {Math.floor(capacity.listen / 60)} min of speech input ·{" "}
+                      {capacity.model} model calls ·{" "}
+                      {capacity.speech.toLocaleString()} speech output
+                      characters
+                    </small>
+                  )}
                 </details>
               </aside>
             </div>
@@ -629,6 +741,42 @@ export default function Workspace() {
             <p className="lead">
               Invitations and completed interviews in this browser’s workspace.
             </p>
+            {list.length > 0 && (
+              <div className="ops" aria-label="Workspace activity">
+                {[
+                  [
+                    "In progress",
+                    list.filter((s) => s.phase === "In progress").length,
+                  ],
+                  [
+                    "Completed",
+                    list.filter((s) => s.phase === "Completed").length,
+                  ],
+                  [
+                    "Confirmed findings",
+                    list
+                      .flatMap((s) => s.turns)
+                      .filter((t) => t.audit?.status === "confirmed").length,
+                  ],
+                  [
+                    "Voice reply p95",
+                    percentile(
+                      list.flatMap((s) =>
+                        s.turns.flatMap((t) =>
+                          t.response_ms == null ? [] : [t.response_ms],
+                        ),
+                      ),
+                      0.95,
+                    ),
+                  ],
+                ].map(([k, v]) => (
+                  <div key={k}>
+                    <small>{k}</small>
+                    <h2>{v}</h2>
+                  </div>
+                ))}
+              </div>
+            )}
             <section className="panel list">
               {!list.length && (
                 <div className="empty">
