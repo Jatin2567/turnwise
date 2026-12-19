@@ -35,10 +35,10 @@ function session() {
   return { voice, sent, events, interruptions };
 }
 test("an unfinished phrase receives a longer pause than a complete sentence", () => {
-  assert.equal(graceMs("I chose a transaction because..."), 2300);
+  assert.equal(graceMs("I chose a transaction because..."), 3500);
   assert.equal(
     graceMs("The database enforces uniqueness for each request."),
-    650,
+    2500,
   );
   assert.equal(graceMs("Skip."), 250);
 });
@@ -172,7 +172,9 @@ test("a normal voice answer sends once without pressing a button", async () => {
     answer: "I streamed each audio frame to the server.",
     signature: "last",
   });
-  await new Promise((resolve) => setTimeout(resolve, 810));
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  assert.equal(sent.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 1250));
   assert.equal(sent.length, 1);
   assert.equal(sent[0].signature, "last");
 });
@@ -572,4 +574,104 @@ test("browser fallback retains all results and keeps an interim tail out of subm
   recognizer.onresult({ results: [part("I used", true), part("Redis", true)] });
   voice.finish();
   assert.equal(sent[0].answer, "I used Redis");
+});
+
+test("a thinking pause and the following phrase produce one signed answer", async (t) => {
+  const { socket, sent } = simulateMic(t);
+  socket.event("connected");
+  socket.event("speech_start");
+  socket.event("processing");
+  socket.event("transcript", {
+    text: "I wrote the client and the worker.",
+    utterance_id: "a",
+    signature: "partial",
+  });
+  await new Promise((r) => setTimeout(r, 1450));
+  assert.equal(sent.length, 0);
+  socket.event("speech_start");
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(sent.length, 0);
+  socket.event("processing");
+  const final = "I wrote the client and the worker. Then I added retries.";
+  socket.event("transcript", {
+    text: final,
+    utterance_id: "b",
+    signature: "complete",
+  });
+  await new Promise((r) => setTimeout(r, 2700));
+  assert.deepEqual(
+    sent.map((x) => [x.answer, x.signature]),
+    [[final, "complete"]],
+  );
+});
+test("untagged onset can overlap a tagged final without prematurely sending it", async (t) => {
+  const { socket, sent, voice } = simulateMic(t);
+  socket.event("connected");
+  socket.event("speech_start");
+  socket.event("processing");
+  socket.event("speech_start");
+  socket.event("transcript", { text: "Skip", utterance_id: "first" });
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(sent.length, 0);
+  socket.event("processing", { utterance_id: "second" });
+  socket.event("transcript", {
+    text: "Skip records that are duplicates.",
+    utterance_id: "second",
+    signature: "two",
+  });
+  voice.finish();
+  assert.equal(sent[0].signature, "two");
+});
+test("quiet mode requests noise suppression and connects the microphone without extra gain", async (t) => {
+  const { voice } = session();
+  const original = Object.getOwnPropertyDescriptor(global, "navigator");
+  const backup = {
+    AudioContext: global.AudioContext,
+    AudioWorkletNode: global.AudioWorkletNode,
+  };
+  let options, connected;
+  global.AudioWorkletNode = class {
+    port = {};
+    connect() {}
+    disconnect() {}
+  };
+  global.AudioContext = class {
+    resume() {}
+    close() {}
+    audioWorklet = { addModule: async () => {} };
+    createGain() {
+      assert.fail("no extra gain on real microphones");
+    }
+    createMediaStreamSource() {
+      return {
+        connect(node) {
+          connected = node;
+        },
+      };
+    }
+  };
+  const track = { stop() {} };
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async (config) => {
+          options = config.audio;
+          return { getAudioTracks: () => [track], getTracks: () => [track] };
+        },
+      },
+    },
+  });
+  t.after(() => {
+    voice.close();
+    Object.assign(global, backup);
+    if (original) Object.defineProperty(global, "navigator", original);
+    else delete global.navigator;
+  });
+  voice.options = { profile: "quiet" };
+  await voice.open(true);
+  assert.equal(options.noiseSuppression, true);
+  assert.equal(options.echoCancellation, true);
+  assert.equal(options.autoGainControl, true);
+  assert.equal(connected, voice.node);
 });
