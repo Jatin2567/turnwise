@@ -161,6 +161,7 @@ class ProviderFrames(unittest.IsolatedAsyncioTestCase):
 
             async def __aiter__(self):
                 for item in [
+                    '{"type":"connected"}',
                     '{"type":"transcript","segment_id":"1","text":"I choose"}',
                     '{"type":"transcript","segment_id":"1","text":"I choose"}',
                     '{"type":"transcript","segment_id":"2","text":"an index."}',
@@ -170,7 +171,10 @@ class ProviderFrames(unittest.IsolatedAsyncioTestCase):
         session = {"id": "test", "turns": [], "seal": "test"}
         with patch.object(voice, "connect", return_value=Stream()):
             await voice.stream(socket, session, 2)
-        self.assertEqual(2, len(socket.sent))
+        self.assertEqual(
+            ["connected", "transcript", "transcript"],
+            [event["type"] for event in socket.sent],
+        )
         self.assertEqual("I choose an index.", socket.sent[-1]["text"])
         self.assertEqual(
             voice.proof(session, "I choose an index."), socket.sent[-1]["signature"]

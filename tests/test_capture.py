@@ -16,26 +16,81 @@ from tests.test_interview import SETUP, candidate, owner
 
 
 class Capture(unittest.IsolatedAsyncioTestCase):
-    def test_profiles_and_vocabulary(self):
-        with patch.object(voice, "key", return_value="fake"):
-            quiet = voice.headers(
-                {
-                    "role": "Python and FastAPI developer",
-                    "alias": "Secret",
-                    "prompt": "Do you use Redis?",
-                    "criteria": [{"name": "React", "rubric": "Docker"}],
-                },
-                "quiet",
-            )
-            standard = voice.headers()
-            noisy = voice.headers(profile="noisy")
-        self.assertEqual(
-            set(json.loads(quiet["keyterms"])), {"FastAPI", "Python", "React", "Redis"}
+    def test_profiles_and_headers(self):
+        with patch.dict(os.environ, GNANI_STT_MODEL=""):
+            for name in voice.PROFILES:
+                config = voice.headers(
+                    {"role": "FastAPI Redis", "alias": "Secret"}, name
+                )
+                self.assertEqual(config["language_code"], "en-IN")
+                self.assertEqual(config["lang_code"], config["language_code"])
+                self.assertEqual(config["format"], "transcribe")
+                self.assertEqual(config["x-format"], config["format"])
+                self.assertEqual(config["x-min-silence-ms"], "600")
+                self.assertEqual(config["x-max-speech-s"], "20")
+                for key in (
+                    "topic",
+                    "keyterms",
+                    "model",
+                    "x-min-speech-ms",
+                    "x-vad-threshold",
+                    "x-min-energy-threshold",
+                ):
+                    self.assertNotIn(key, config)
+                self.assertNotIn("Secret", str(config))
+            self.assertEqual(voice.headers(model="prisma-v3.0")["model"], "prisma-v3.0")
+        with patch.object(voice.websockets, "connect") as opened:
+            voice.connect()
+            self.assertEqual(opened.call_args.kwargs["open_timeout"], 15)
+            self.assertEqual(opened.call_args.kwargs["ping_interval"], 20)
+
+    async def test_no_audio_before_ready_and_invalid_config_rejected(self):
+        class Client:
+            async def receive_bytes(self):
+                raise AssertionError("premature mic read")
+
+            async def send_json(self, _event):
+                raise AssertionError("unexpected notification")
+
+        class Provider:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def __aiter__(self):
+                await asyncio.sleep(0.01)
+                yield json.dumps(self.first)
+
+        for hello in [
+            {"type": "error"},
+            {"type": "speech_start"},
+            {"type": "connected", "config": {"chunk_size": 256}},
+        ]:
+            provider = Provider()
+            provider.first = hello
+            with (
+                patch.object(voice, "connect", return_value=provider),
+                self.assertRaises(ValueError),
+            ):
+                await voice.stream(Client(), {}, 1)
+
+    def test_dedup_including_missing_id_and_zero_index(self):
+        seen = set()
+        self.assertTrue(voice.new_segment({"segment_index": 0}, seen))
+        self.assertFalse(voice.new_segment({"segment_index": 0}, seen))
+        self.assertTrue(
+            voice.new_segment({"segment_id": "a", "segment_index": 1}, seen)
         )
-        self.assertNotIn("Secret", str(quiet))
-        for key in ["x-vad-threshold", "x-min-energy-threshold"]:
-            self.assertLess(float(quiet[key]), float(standard[key]))
-            self.assertLess(float(standard[key]), float(noisy[key]))
+        self.assertFalse(voice.new_segment({"segment_id": "a"}, seen))
+        self.assertFalse(
+            voice.new_segment({"segment_id": "", "segment_index": 1}, seen)
+        )
+        self.assertTrue(voice.new_segment({}, seen))
+        self.assertTrue(voice.new_segment({}, seen))
+
+    def test_echo_allows_short_shared_phrases(self):
         self.assertFalse(
             dialogue.echo(
                 "the database in my application",
@@ -44,7 +99,7 @@ class Capture(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_caption_order_uses_onset_not_delivery_time(self):
-        self.assertEqual(voice.headers()["x-max-speech-s"], "5")
+        self.assertEqual(voice.headers()["x-max-speech-s"], "20")
         events = []
 
         class Client:
@@ -62,6 +117,7 @@ class Capture(unittest.IsolatedAsyncioTestCase):
                 pass
 
             async def __aiter__(self):
+                yield json.dumps({"type": "connected"})
                 for uid in ("first", "second"):
                     yield json.dumps({"type": "speech_start", "utterance_id": uid})
                 for uid in ("second", "first"):
