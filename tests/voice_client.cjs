@@ -176,3 +176,192 @@ test("a normal voice answer sends once without pressing a button", async () => {
   assert.equal(sent.length, 1);
   assert.equal(sent[0].signature, "last");
 });
+
+function simulateMic(t) {
+  const oldSocket = global.WebSocket,
+    oldLocation = global.location;
+  global.location = { protocol: "https:", host: "voice.test" };
+  global.WebSocket = class {
+    sent = [];
+    readyState = 1;
+    bufferedAmount = 0;
+    send(packet) {
+      this.sent.push(packet);
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    event(type, data = {}) {
+      this.onmessage({ data: JSON.stringify({ type, ...data }) });
+    }
+  };
+  const state = session(),
+    v = state.voice;
+  v.useGnani = true;
+  v.node = { port: {}, disconnect() {} };
+  v.listen(1, 0, 0, 7);
+  const socket = v.ws;
+  socket.onopen();
+  const frame = (amplitude) =>
+    v.node.port.onmessage({ data: new Int16Array(512).fill(amplitude).buffer });
+  t.after(() => {
+    v.pause();
+    global.WebSocket = oldSocket;
+    global.location = oldLocation;
+  });
+  return { ...state, socket, frame };
+}
+test("soft opening syllables survive the handshake, stale sockets are ignored", (t) => {
+  const { voice, socket, frame } = simulateMic(t);
+  for (let i = 0; i < 18; i++) frame(0);
+  frame(82);
+  frame(215);
+  assert.equal(socket.sent.length, 1);
+  assert.equal(JSON.parse(socket.sent[0]).revision, 7);
+  socket.event("connected");
+  frame(840);
+  assert.deepEqual(
+    socket.sent.slice(1).map((b) => new Int16Array(b)[0]),
+    [...Array(8).fill(0), 82, 215, 840],
+  );
+  voice.pause();
+  socket.event("transcript", { text: "old answer" });
+  assert.equal(voice.draft, undefined);
+});
+test("a second utterance already in progress prevents the first final being sent", async (t) => {
+  const { voice, socket, sent } = simulateMic(t);
+  socket.event("connected");
+  socket.event("speech_start", { utterance_id: "one" });
+  socket.event("processing");
+  socket.event("speech_start", { utterance_id: "two" });
+  socket.event("transcript", { utterance_id: "one", text: "Skip" });
+  await new Promise((r) => setTimeout(r, 340));
+  assert.equal(sent.length, 0);
+  socket.event("transcript", {
+    utterance_id: "two",
+    text: "Skip irrelevant records",
+    signature: "both",
+  });
+  voice.finish();
+  assert.deepEqual(
+    sent.map((x) => x.signature),
+    ["both"],
+  );
+});
+test("an empty follow-on transcript holds the previous draft for explicit review", async (t) => {
+  const { socket, sent, events, voice } = simulateMic(t);
+  socket.event("connected");
+  socket.event("transcript", { text: "Repeat" });
+  socket.event("empty");
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(sent.length, 0);
+  assert.ok(events.some((s) => s.includes("no words")));
+  voice.finish();
+  assert.equal(sent.length, 1);
+});
+test("the connection queue stays bounded and a clipped draft cannot auto-send", (t) => {
+  const { voice, socket, frame, events } = simulateMic(t);
+  for (let i = 0; i < 175; i++) frame(200);
+  socket.event("connected");
+  assert.equal(socket.sent.length, 76);
+  socket.event("transcript", { text: "Skip" });
+  assert.equal(voice.blocked, true);
+  assert.ok(events.some((s) => s.includes("audio was lost")));
+});
+test("worklet keeps a 512-sample frame boundary through silence, clamping and a muted track", () => {
+  let Processor;
+  new Function(
+    "AudioWorkletProcessor",
+    "registerProcessor",
+    fs.readFileSync(path.join(__dirname, "../web/public/mic.js"), "utf8"),
+  )(class {}, (_, p) => {
+    Processor = p;
+  });
+  const processor = new Processor(),
+    chunks = [];
+  processor.port = { postMessage: (b) => chunks.push(new Int16Array(b)) };
+  processor.process([[new Float32Array(128).fill(1.5)]]);
+  processor.process([[new Float32Array(128).fill(-2)]]);
+  for (let i = 0; i < 6; i++) processor.process([[]]);
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0].byteLength, 1024);
+  assert.equal(chunks[0][0], 32767);
+  assert.equal(chunks[0][128], -32767);
+  assert.ok(chunks[1].every((v) => v === 0));
+});
+test("generated audio check never opens a mic, triggers a browser fallback or submits", async (t) => {
+  const { voice, sent } = simulateMic(t);
+  voice.pause();
+  const original = {
+    AudioContext: global.AudioContext,
+    AudioWorkletNode: global.AudioWorkletNode,
+    fetch: global.fetch,
+  };
+  let result = "",
+    starts = 0;
+  const chain = {
+    connect(next) {
+      return next;
+    },
+    start() {
+      starts++;
+    },
+    disconnect() {},
+    gain: {},
+  };
+  global.AudioContext = class {
+    audioWorklet = { addModule: async () => {} };
+    resume() {}
+    close() {}
+    createGain() {
+      return chain;
+    }
+    createBufferSource() {
+      return chain;
+    }
+    decodeAudioData() {
+      return {};
+    }
+  };
+  global.AudioWorkletNode = class {
+    port = {};
+    connect() {}
+    disconnect() {}
+  };
+  global.fetch = async (url) => {
+    assert.match(url, /room\/room\/sample$/);
+    return new Response("sample");
+  };
+  voice.options = {
+    check: {
+      invite: "link",
+      sample: true,
+      result: (text) => (result = text),
+      fail: assert.fail,
+    },
+    profile: "quiet",
+  };
+  try {
+    await voice.open(true);
+    assert.equal(voice.mic, undefined);
+    voice.startCheck();
+    const ws = voice.ws;
+    ws.onopen();
+    const auth = JSON.parse(ws.sent[0]);
+    assert.deepEqual(
+      [auth.check, auth.profile, auth.consent],
+      [true, "quiet", true],
+    );
+    assert.equal(starts, 0);
+    ws.event("connected");
+    assert.equal(starts, 1);
+    ws.event("transcript", { text: "I built a voice assistant." });
+    assert.equal(result, "I built a voice assistant.");
+    assert.equal(sent.length, 0);
+    assert.equal(voice.draft, undefined);
+  } finally {
+    voice.close();
+    Object.assign(global, original);
+  }
+});
