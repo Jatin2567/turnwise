@@ -378,14 +378,3 @@ async def probe():
     status[provider()] = (
         "ok" if finding["source"] in (MODEL, GROQ_MODEL) else "unverified"
     )
-
-    # One deployment only. Never compare candidate recordings.
-    if os.getenv("RENDER") and await worker(db.reserve, "speech-compare-release", 1, 1):
-        from .compare_speech import compare
-
-        try:
-            await compare(metered=True)
-        except Exception as exc:  # noqa: BLE001
-            logging.getLogger("uvicorn.error").warning(
-                "comparison model=setup error=%s", type(exc).__name__
-            )

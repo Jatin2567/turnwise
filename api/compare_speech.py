@@ -74,21 +74,15 @@ async def measure(model, pcm):
     return len(results), len(reference), len(actual), edits(reference, actual)
 
 
-async def compare(metered=False):
+async def compare():
     if not voice.key():
         raise ValueError("Set GNANI_API_KEY")
-    if metered and not await voice.worker(
-        voice.db.reserve, "speech", len(FIRST) + len(SECOND), 24000
-    ):
-        return
     first = await clip(FIRST)
     quiet = await clip(SECOND, 4)
     pcm = first + bytes(32 * PAUSE_MS) + quiet + bytes(64000)
     if len(pcm) > 32000 * 29:
         raise ValueError("Sample too long")
     for model in ("", "prisma-v3.0"):
-        if metered and not await voice.worker(voice.db.reserve, "listen", 36, 3600):
-            return
         try:
             measurements = await measure(model, pcm)
             log.info(
@@ -106,5 +100,8 @@ async def compare(metered=False):
 
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv()
     logging.basicConfig(level=logging.INFO)
     asyncio.run(compare())
