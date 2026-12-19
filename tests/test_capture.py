@@ -175,3 +175,25 @@ class CheckAccess(unittest.TestCase):
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(handshake(device="Z" * 40), "unavailable")
                 self.assertEqual(handshake(), "connected")
+
+
+class ClientCache(unittest.TestCase):
+    def test_shell_and_mic_revalidate(self):
+        from fastapi import Request, Response
+
+        from api.main import guard
+
+        async def respond(_request):
+            return Response("ok")
+
+        for path, expected in [
+            ("/interview/", "no-cache"),
+            ("/mic.js", "no-cache"),
+            ("/api/health", "no-store"),
+            ("/_next/static/chunks/hash.js", None),
+        ]:
+            request = Request(
+                {"type": "http", "method": "GET", "path": path, "headers": []}
+            )
+            result = asyncio.run(guard(request, respond))
+            self.assertEqual(result.headers.get("cache-control"), expected)

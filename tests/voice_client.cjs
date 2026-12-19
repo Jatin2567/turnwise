@@ -365,3 +365,21 @@ test("generated audio check never opens a mic, triggers a browser fallback or su
     Object.assign(global, original);
   }
 });
+
+test("steady noise cannot keep resetting the caption review deadline", (t) => {
+  const { voice, socket, frame } = simulateMic(t);
+  socket.event("connected");
+  socket.event("transcript", { text: "My answer has a complete thought." });
+  const autoSend = voice.timer;
+  for (let i = 0; i < 4; i++) frame(380);
+  const review = voice.timer;
+  assert.notEqual(review, autoSend);
+  for (let i = 0; i < 24; i++) frame(380);
+  assert.equal(voice.timer, review);
+  socket.event("speech_start", { utterance_id: "two" });
+  socket.event("transcript", {
+    utterance_id: "two",
+    text: "My answer has a complete thought. Here is more context.",
+  });
+  assert.notEqual(voice.timer, review);
+});
