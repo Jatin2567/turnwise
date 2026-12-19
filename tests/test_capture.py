@@ -120,6 +120,15 @@ class Capture(unittest.IsolatedAsyncioTestCase):
                 yield json.dumps({"type": "connected"})
                 for uid in ("first", "second"):
                     yield json.dumps({"type": "speech_start", "utterance_id": uid})
+                yield json.dumps(
+                    {
+                        "type": "transcript",
+                        "utterance_id": "first",
+                        "segment_id": "first",
+                        "is_final": False,
+                        "text": "tentative",
+                    }
+                )
                 for uid in ("second", "first"):
                     yield json.dumps(
                         {
@@ -133,6 +142,7 @@ class Capture(unittest.IsolatedAsyncioTestCase):
         session = {"id": "test", "turns": [], "seal": "fake"}
         with patch.object(voice, "connect", return_value=Provider()):
             await voice.stream(Client(), session, 1)
+        self.assertIn({"type": "preview", "text": "tentative"}, events)
         self.assertEqual(events[-1]["text"], "first second")
         self.assertEqual(events[-1]["signature"], voice.proof(session, "first second"))
 

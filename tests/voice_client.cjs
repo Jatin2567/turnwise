@@ -675,3 +675,41 @@ test("quiet mode requests noise suppression and connects the microphone without 
   assert.equal(options.autoGainControl, true);
   assert.equal(connected, voice.node);
 });
+
+test("provider previews are replaced and never sent as an answer", (t) => {
+  const { socket, voice, sent } = simulateMic(t);
+  const preview = [];
+  voice.cb.preview = (text) => preview.push(text);
+  socket.event("connected");
+  socket.event("speech_start");
+  socket.event("preview", { text: "I build" });
+  assert.equal(voice.draft, undefined);
+  assert.equal(preview.at(-1), "I build");
+  socket.event("transcript", { text: "I built it.", signature: "final" });
+  assert.equal(preview.at(-1), "");
+  voice.finish();
+  assert.deepEqual(
+    sent.map((u) => u.answer),
+    ["I built it."],
+  );
+});
+test("a rehearsal starts once after both audio and provider are ready", (t) => {
+  const { socket, voice } = simulateMic(t);
+  let starts = 0;
+  voice.ctx = { currentTime: 2 };
+  voice.rehearsedAnswer = {
+    start(when) {
+      starts++;
+      assert.equal(when, 2.45);
+    },
+    disconnect() {},
+  };
+  voice.readyToAnswer = true;
+  voice.playAnswer();
+  assert.equal(starts, 0);
+  socket.event("connected");
+  voice.playAnswer();
+  assert.equal(starts, 1);
+  voice.pause();
+  assert.equal(voice.rehearsedAnswer, undefined);
+});

@@ -71,8 +71,10 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(voice, "connect", return_value=Upstream()):
             await voice.stream(Downstream(), self.session, 1)
         self.assertEqual(
-            ["connected", "speech_start", "transcript"], [m["type"] for m in output]
+            ["connected", "speech_start", "preview", "transcript"],
+            [m["type"] for m in output],
         )
+        self.assertEqual(output[2], {"type": "preview", "text": "draft"})
         self.assertEqual(212, output[-1]["ms"])
         self.assertEqual(voice.proof(self.session, "final"), output[-1]["signature"])
         self.session["turns"].append({})
