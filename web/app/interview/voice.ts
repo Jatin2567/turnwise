@@ -369,7 +369,8 @@ export class Duplex {
       quietSince = performance.now(),
       warned = false;
     let localEnd = 0,
-      heardAt = 0,
+      detectedSound = false,
+      reviewTimerArmed = false,
       waitingForFinal = 0;
     this.providerReady = false;
     this.handshake = setTimeout(() => {
@@ -412,6 +413,7 @@ export class Duplex {
           if (loud++ === 0) first = now;
           if (loud >= 3) {
             quietSince = now;
+            if (!this.talking) detectedSound = true;
             this.lastSpeech = now;
             localEnd = now;
             // Local energy can be noise. Only cut off TTS for a sustained,
@@ -421,17 +423,18 @@ export class Duplex {
               this.draft &&
               !this.awaitingSpeech &&
               !this.hold &&
-              !this.blocked
+              !this.blocked &&
+              !reviewTimerArmed
             ) {
+              // A constant background hum must not reset this timer every frame.
+              reviewTimerArmed = true;
               clearTimeout(this.timer);
               this.timer = setTimeout(() => {
                 if (!current() || this.awaitingSpeech || !this.draft) return;
-                if (localEnd > heardAt) {
-                  this.protect(
-                    "I heard more sound but got no more words. Check the caption or retry.",
-                  );
-                  this.cb.status("Check transcript");
-                }
+                this.protect(
+                  "More sound came through without any words. Check the caption or retry.",
+                );
+                this.cb.status("Check transcript");
               }, 3500);
             }
           }
@@ -446,11 +449,14 @@ export class Duplex {
         !this.draft &&
         !this.awaitingSpeech &&
         !check &&
-        now - quietSince > 5500
+        !this.blocked &&
+        now - quietSince > (detectedSound ? 3500 : 5500)
       ) {
         warned = true;
         this.cb.warn(
-          "Very little microphone input. Check mute and the input meter. Retry with Quiet voice if needed.",
+          detectedSound
+            ? "The microphone picked up sound but Gnani returned no words. Try Quiet voice, or change your microphone and retry."
+            : "Very little microphone input. Check mute and the input meter. Retry with Quiet voice if needed.",
         );
       }
       if (
@@ -500,7 +506,7 @@ export class Duplex {
         if (id) this.pending.delete(id);
         else if (this.pending.size <= 1) this.pending.clear();
         waitingForFinal = 0;
-        heardAt = performance.now();
+        reviewTimerArmed = false;
         if (event.type === "empty" || !event.text?.trim()) {
           const message =
             "Speech detected, but no words came through. Try Quiet voice or a different microphone.";
@@ -510,7 +516,10 @@ export class Duplex {
           }
           this.awaitingSpeech = this.pending.size > 0;
           if (this.draft) this.protect(message);
-          else this.cb.warn(message);
+          else {
+            warned = true;
+            this.cb.warn(message);
+          }
           this.cb.status("Listening");
           return;
         }
