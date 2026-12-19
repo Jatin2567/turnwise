@@ -35,6 +35,12 @@ export function graceMs(text: string) {
 
 export type Profile = "standard" | "quiet" | "noisy";
 type Options = {
+  // The isolated rehearsal feeds a fixed generated clip through the worklet.
+  // Never request a microphone or start a browser speech service in this mode.
+  rehearsal?: {
+    clip: () => string;
+    questionAudio: (pcm: Float32Array) => void;
+  };
   profile?: Profile;
   input?: string;
   devices?: (mics: MediaDeviceInfo[]) => void;
@@ -72,6 +78,15 @@ export class Duplex {
   private ctx?: AudioContext;
   private sample?: AudioBufferSourceNode;
   private providerReady = false;
+  private rehearsedAnswer?: AudioBufferSourceNode;
+  private readyToAnswer = false;
+  private playAnswer() {
+    if (!this.readyToAnswer || !this.providerReady || !this.rehearsedAnswer)
+      return;
+    this.readyToAnswer = false;
+    this.rehearsedAnswer.start(this.ctx!.currentTime + 0.45);
+    this.cb.status("Sample answer");
+  }
   private watchdog?: ReturnType<typeof setInterval>;
   private handshake?: ReturnType<typeof setTimeout>;
   private pending = new Set<string>();
@@ -110,6 +125,8 @@ export class Duplex {
     private options: Options = {},
   ) {}
   async open(gnani: boolean) {
+    if (this.options.rehearsal && !gnani)
+      throw Error("Speech service unavailable");
     this.useGnani = gnani;
     this.ctx = new AudioContext({ sampleRate: 16000 });
     await this.ctx.resume();
@@ -121,6 +138,7 @@ export class Duplex {
       const node = (this.node = new AudioWorkletNode(ctx, "pcm-frames"));
       node.port.onmessage = () => {};
       node.connect(ctx.destination);
+      if (this.options.rehearsal) return;
       const { input, check } = this.options;
       if (check?.sample) {
         const controller = (this.request = new AbortController());
@@ -308,6 +326,11 @@ export class Duplex {
   }
   pause() {
     this.epoch++;
+    this.readyToAnswer = false;
+    if (this.rehearsedAnswer) {
+      this.rehearsedAnswer.disconnect();
+      this.rehearsedAnswer = undefined;
+    }
     this.providerReady = false;
     this.clearPending();
     clearTimeout(this.handshake);
@@ -598,7 +621,12 @@ export class Duplex {
         quietSince = performance.now();
         if (!this.talking) this.cb.status("Listening");
         this.sample?.start();
+        this.playAnswer();
         if (!check) void this.startPreview(current);
+      }
+      if (event.type === "preview" && !check && !this.talking) {
+        // Unconfirmed words are display-only. Never sign or submit them.
+        this.cb.preview?.(event.text);
       }
       if (event.type === "speech_start") {
         if (id) this.pending.add(id);
@@ -682,6 +710,7 @@ export class Duplex {
         return;
       }
       this.cb.lost();
+      if (this.options.rehearsal) return;
       if (this.draft) {
         clearTimeout(this.timer);
         this.blocked = true;
@@ -729,6 +758,18 @@ export class Duplex {
           ? "Connecting"
           : "Listening",
     );
+    const rehearsal = this.options.rehearsal;
+    if (rehearsal) {
+      const ctx = this.ctx!;
+      const res = await fetch(rehearsal.clip());
+      if (!res.ok) throw Error("Sample unavailable");
+      const buffer = await ctx.decodeAudioData(await res.arrayBuffer());
+      if (epoch !== this.epoch) return;
+      const source = (this.rehearsedAnswer = ctx.createBufferSource());
+      source.buffer = buffer;
+      source.connect(this.node!);
+      source.connect(ctx.destination);
+    }
     this.listen(seq, epoch, 0, revision);
     if (!this.talking) return;
     let began = false;
@@ -747,6 +788,11 @@ export class Duplex {
     const done = () => {
       if (current()) {
         this.talking = false;
+        if (rehearsal) {
+          this.readyToAnswer = true;
+          this.playAnswer();
+          return;
+        }
         this.cb.status(
           this.useGnani && !this.fallback && !this.providerReady
             ? "Connecting"
@@ -803,6 +849,7 @@ export class Duplex {
             data = buf.getChannelData(0);
           for (let i = 0; i < samples; i++)
             data[i] = raw.getInt16(2 * i, true) / 32768;
+          rehearsal?.questionAudio(new Float32Array(data));
           const src = ctx.createBufferSource();
           src.buffer = buf;
           src.connect(ctx.destination);
@@ -823,6 +870,7 @@ export class Duplex {
         return;
       } catch {
         if (!current()) return;
+        if (rehearsal) throw Error("Interviewer audio unavailable");
         if (began) {
           this.stopOutput();
           this.cb.warn(

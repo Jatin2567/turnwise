@@ -43,7 +43,20 @@ type Session = Preview & {
   repair?: "repeat" | "think" | "clarify" | "echo" | "ready";
 };
 type Endpoint = { sid: string; invite: string; device: string };
+import Rehearsal from "./rehearsal";
 export default function Interview() {
+  const [demo, setDemo] = useState<boolean>();
+  useEffect(() => {
+    setDemo(
+      !location.hash &&
+        new URLSearchParams(location.search).get("demo") === "1",
+    );
+  }, []);
+  if (demo === undefined) return null;
+  return demo ? <Rehearsal /> : <Candidate />;
+}
+
+function Candidate() {
   const [info, setInfo] = useState<Preview>(),
     [room, setRoom] = useState<Session>(),
     [alias, setAlias] = useState(""),
