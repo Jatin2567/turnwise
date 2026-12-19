@@ -31,102 +31,71 @@ def key():
 
 
 SAMPLE = "I built a voice assistant using Python and a database."
-PROFILES = {
-    # Speech probability and minimum RMS. Every frame is still forwarded.
-    "standard": ("0.55", "0.004"),
-    "quiet": ("0.47", "0.002"),
-    "noisy": ("0.68", "0.009"),
-}
-TERMS = (
-    "FastAPI",
-    "WebSocket",
-    "WebSockets",
-    "PostgreSQL",
-    "Python",
-    "React",
-    "Next.js",
-    "TypeScript",
-    "JavaScript",
-    "Node.js",
-    "MongoDB",
-    "Redis",
-    "Kafka",
-    "SQL",
-    "Docker",
-    "Kubernetes",
-    "Java",
-    "C++",
-    "REST",
-    "GraphQL",
-    "AudioWorklet",
-    "PCM",
-    "RAG",
-    "STT",
-    "TTS",
-    "LLM",
-    "LangGraph",
-    "Gnani",
-    "Prisma",
-    "Timbre",
-    "VAD",
-    "idempotency",
-    "API",
-    "JSON",
-    "AWS",
-    "gRPC",
-    "PyTorch",
-    "TensorFlow",
-    "NumPy",
-    "CSS",
-    "HTML",
-)
+PROFILES = {"standard", "quiet", "noisy"}
 
 
-def headers(session=None, profile="standard"):
-    threshold, energy = PROFILES[profile]
+def headers(session=None, profile="standard", *, model=None):
+    # Shared across profiles. Only the browser's local interruption detector
+    # uses the input profile. Send no rubric, keyword hints or custom VAD gates.
+    if profile not in PROFILES:
+        raise ValueError("Unknown microphone profile")
     config = {
         "x-api-key-id": key(),
-        "model": "prisma-v3.0",
         "language_code": "en-IN",
-        "x-sample-rate": "16000",
-        "x-vad-threshold": threshold,
-        "x-min-energy-threshold": energy,
-        "x-min-speech-ms": "110" if profile != "noisy" else "170",
-        "x-min-silence-ms": "780",
-        # Prisma emits final segments. Deliver long answers incrementally.
-        "x-max-speech-s": "5",
-        "x-idle-timeout-sec": "120",
         "format": "transcribe",
-        "topic": "Professional interview about project experience and technical decisions",
+        # Compatibility with the gateway configuration used in Charcha.
+        "lang_code": "en-IN",
+        "x-format": "transcribe",
+        "x-sample-rate": "16000",
+        "x-min-silence-ms": "600",
+        "x-max-speech-s": "20",
+        "x-idle-timeout-sec": "120",
     }
-    if session:
-        # Only select known terms. Never send arbitrary text, names or a rubric as headers.
-        material = " ".join(
-            [session.get("role", ""), session.get("prompt", "")]
-            + [
-                c.get("name", "") + " " + c.get("question", "")
-                for c in session.get("criteria", [])
-            ]
-        )
-        terms = [
-            term
-            for term in TERMS
-            if re.search(
-                r"(?<!\w)" + re.escape(term) + r"(?!\w)", material, re.IGNORECASE
-            )
-        ]
-        if terms:
-            config["keyterms"] = json.dumps(terms[:12])
+    if model is None:
+        model = os.getenv("GNANI_STT_MODEL", "").strip()
+    if model:
+        if model not in ("prisma-v2.5", "prisma-v3.0"):
+            raise ValueError("Unsupported speech model")
+        config["model"] = model
     return config
 
 
-def connect(session=None, profile="standard"):
+def connect(session=None, profile="standard", *, model=None):
     return websockets.connect(
         STT,
-        additional_headers=headers(session, profile),
-        open_timeout=7,
-        close_timeout=1,
+        additional_headers=headers(session, profile, model=model),
+        open_timeout=15,
+        ping_interval=20,
+        close_timeout=2,
     )
+
+
+async def ready_messages(upstream):
+    """A WebSocket opening is not the same as the STT service being ready."""
+    messages = aiter(upstream)
+    async with asyncio.timeout(5):
+        message = json.loads(await anext(messages))
+    if message.get("type") != "connected":
+        raise ValueError("Unexpected speech handshake")
+    config = message.get("config") or {}
+    if (
+        int(config.get("sample_rate", 16000)) != 16000
+        or int(config.get("chunk_size", 512)) != 512
+    ):
+        raise ValueError("Unexpected speech configuration")
+    return messages
+
+
+def new_segment(message, seen):
+    # Preserve a numeric index of zero and allow distinct untagged events.
+    tags = {
+        (name, str(message[name]))
+        for name in ("segment_id", "segment_index")
+        if message.get(name) not in (None, "")
+    }
+    duplicate = not seen.isdisjoint(tags)
+    seen.update(tags)
+    return not duplicate
 
 
 async def speak(prompt):
@@ -227,7 +196,13 @@ async def stream(
     ws: WebSocket, s, seconds, metered=False, *, profile="standard", check=False
 ):
     stats = {"frames": 0, "peak": 0, "segments": 0, "empty": 0, "gaps": 0}
+    open_started = time.monotonic()
     async with connect(s, profile) as upstream:
+        messages = await ready_messages(upstream)
+        budget = seconds if check else seconds - (time.monotonic() - open_started)
+        if budget <= 0:
+            return
+        await ws.send_json({"type": "connected"})
 
         async def upload():
             # Limit burst size at the transport and bound the total amount sent.
@@ -271,7 +246,7 @@ async def stream(
             phrases: dict[int, list[str]] = {}
             seen = set()
             total = 0
-            async for raw in upstream:
+            async for raw in messages:
                 m = json.loads(raw)
                 kind = m.get("type")
                 uid = m.get("utterance_id")
@@ -283,25 +258,15 @@ async def stream(
                     order.setdefault(str(uid), len(order))
                 if kind == "error":
                     raise ValueError("Speech service declined request")
-                if kind in ("speech_start", "processing", "connected"):
-                    if kind == "connected":
-                        config = m.get("config") or {}
-                        if (
-                            int(config.get("sample_rate", 16000)) != 16000
-                            or int(config.get("chunk_size", 512)) != 512
-                        ):
-                            raise ValueError("Unexpected speech configuration")
+                if kind in ("speech_start", "processing"):
                     event = {"type": kind}
                     if m.get("utterance_id") is not None:
                         event["utterance_id"] = str(m["utterance_id"])
                     await ws.send_json(event)
                 if kind == "transcript" and m.get("is_final", True):
                     phrase = (m.get("text") or "").strip()
-                    ident = m.get("segment_id")
-                    if ident is not None and ident in seen:
+                    if not new_segment(m, seen):
                         continue
-                    if ident is not None:
-                        seen.add(ident)
                     if not phrase:
                         stats["empty"] += 1
                         await ws.send_json(
@@ -334,7 +299,7 @@ async def stream(
         jobs = [asyncio.create_task(task()) for task in (upload, receive)]
         try:
             done, _ = await asyncio.wait(
-                jobs, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+                jobs, timeout=budget, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
                 task.result()
@@ -375,11 +340,12 @@ async def probe():
             raise ValueError("Missing speech")
         status["timbre"] = "ok"
         pcm += bytes(48000)
-        async with asyncio.timeout(14), connect() as upstream:
+        async with asyncio.timeout(28), connect() as upstream:
+            messages = await ready_messages(upstream)
             for i in range(0, len(pcm), 1024):
                 await upstream.send(pcm[i : i + 1024].ljust(1024, b"\0"))
                 await asyncio.sleep(0.032)
-            async for raw in upstream:
+            async for raw in messages:
                 msg = json.loads(raw)
                 if msg.get("type") == "error":
                     break
@@ -412,3 +378,14 @@ async def probe():
     status[provider()] = (
         "ok" if finding["source"] in (MODEL, GROQ_MODEL) else "unverified"
     )
+
+    # One deployment only. Never compare candidate recordings.
+    if os.getenv("RENDER") and await worker(db.reserve, "speech-compare-release", 1, 1):
+        from .compare_speech import compare
+
+        try:
+            await compare(metered=True)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("uvicorn.error").warning(
+                "comparison model=setup error=%s", type(exc).__name__
+            )
