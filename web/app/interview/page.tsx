@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import {
+  LoaderCircle,
   Mic,
   Keyboard,
   ShieldCheck,
@@ -55,11 +56,32 @@ export default function Interview() {
     [text, setText] = useState(""),
     [remaining, setRemaining] = useState(0);
   const [caption, setCaption] = useState(""),
+    [preview, setPreview] = useState(""),
+    [savingCaption, setSavingCaption] = useState(""),
+    [voicePending, setVoicePending] = useState(false),
     [manual, setManual] = useState(false),
     [level, setLevel] = useState(0),
     [checking, setChecking] = useState(false),
     [testResult, setTestResult] = useState("");
   const manualRef = useRef(false);
+  const lastCheck = useRef("");
+  const cancelOpen = useRef<null | (() => void)>(null);
+  const transcript = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const area = transcript.current;
+    if (area) area.scrollTop = area.scrollHeight;
+  }, [caption, preview, savingCaption]);
+  const permissionNotice = voicePending && (
+    <div className="permission-notice">
+      <span role="status">
+        <LoaderCircle className="permission-spinner" aria-hidden="true" />
+        Waiting for microphone access…
+      </span>
+      <button type="button" onClick={() => cancelOpen.current?.()}>
+        Cancel
+      </button>
+    </div>
+  );
   const [input, setInput] = useState(""),
     [profile, setProfile] = useState<Profile>("standard"),
     [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -117,13 +139,15 @@ export default function Interview() {
           invite,
           sample,
           fail: finishCheck,
-          result: (line) =>
-            finishCheck(
+          result: (line) => {
+            if (testAudio.current !== test) return;
+            lastCheck.current =
               (sample ? "Sample transcript" : "Gnani heard") +
-                " · “" +
-                line +
-                "”",
-            ),
+              " · “" +
+              line +
+              "”";
+            finishCheck(lastCheck.current);
+          },
         },
       },
     ));
@@ -150,10 +174,12 @@ export default function Interview() {
       <label>
         Microphone
         <select
+          name="microphone"
           value={input}
           disabled={checking || busy}
           onChange={(e) => {
             setInput(e.target.value);
+            lastCheck.current = "";
             setTestResult("");
           }}
         >
@@ -169,9 +195,11 @@ export default function Interview() {
         Input profile
         <select
           disabled={checking || busy}
+          name="inputProfile"
           value={profile}
           onChange={(e) => {
             setProfile(e.target.value as Profile);
+            lastCheck.current = "";
             setTestResult("");
           }}
         >
@@ -199,11 +227,13 @@ export default function Interview() {
   const cache = () => "turn:" + endpoint.current.sid;
   const complete = room?.phase === "Completed";
   function release() {
+    cancelOpen.current?.();
     audio.current?.close();
     audio.current = undefined;
   }
   function accept(s: Session) {
     live.current = s;
+    setSavingCaption("");
     setRoom(s);
     setRemaining(s.remaining);
     deadline.current = Date.now() + s.remaining * 1000;
@@ -248,6 +278,7 @@ export default function Interview() {
       return;
     lock.current = true;
     setBusy(true);
+    setSavingCaption(u.method === "keyboard" ? "" : u.answer);
     audio.current?.pause();
     setStatus("Thinking");
     warn("");
@@ -306,7 +337,10 @@ export default function Interview() {
     }
   }
   async function enable(gnani: boolean) {
+    if (cancelOpen.current) return false;
     release();
+    setVoicePending(true);
+    setStatus("Connecting voice");
     warn("");
     const { sid, device } = endpoint.current;
     const d = (audio.current = new Duplex(
@@ -317,6 +351,7 @@ export default function Interview() {
         warn,
         submit,
         caption: setCaption,
+        preview: setPreview,
         level: setLevel,
         interrupt: (ms) => {
           metrics.current.interruptions++;
@@ -330,18 +365,41 @@ export default function Interview() {
       },
       { input, profile, devices: setDevices },
     ));
+    let canceled = false;
+    let cancel!: () => void;
+    const canceledOpen = new Promise<false>((resolve) => {
+      cancel = () => {
+        canceled = true;
+        resolve(false);
+      };
+    });
+    cancelOpen.current = cancel;
     try {
-      await d.open(gnani);
+      const ready = await Promise.race([
+        d.open(gnani).then(() => true),
+        canceledOpen,
+      ]);
+      if (!ready || canceled || audio.current !== d || !active.current)
+        return false;
       setSpoken(true);
       return true;
     } catch {
-      release();
-      setSpoken(false);
-      setStatus("Text mode");
-      warn(
-        "Microphone unavailable. Check browser permissions or continue in text.",
-      );
+      if (audio.current === d && !canceled)
+        warn(
+          "Microphone unavailable. Check browser permissions or continue in text.",
+        );
+      canceled = true;
       return false;
+    } finally {
+      if (cancelOpen.current === cancel) {
+        cancelOpen.current = null;
+        setVoicePending(false);
+        if (canceled && audio.current === d) {
+          release();
+          setSpoken(false);
+          setStatus("Text mode");
+        }
+      }
     }
   }
   useEffect(() => {
@@ -463,7 +521,8 @@ export default function Interview() {
             <h1>Interview complete</h1>
             <p>
               Thank you, {room?.alias}. Your microphone is off. The hiring team
-              can review your {room?.seq} saved answers. You can close this tab.
+              can review your {room?.seq} saved{" "}
+              {room?.seq === 1 ? "answer" : "answers"}. You can close this tab.
             </p>
           </section>
         ) : !room ? (
@@ -514,6 +573,7 @@ export default function Interview() {
               <label>
                 Display name
                 <input
+                  name="displayName"
                   maxLength={60}
                   placeholder="Name or alias"
                   disabled={info.started}
@@ -542,10 +602,12 @@ export default function Interview() {
               <label className="check">
                 <input
                   type="checkbox"
+                  name="recordingConsent"
                   checked={consent}
                   disabled={checking || busy}
                   onChange={(e) => {
                     setConsent(e.target.checked);
+                    lastCheck.current = "";
                     setTestResult("");
                   }}
                 />
@@ -556,12 +618,10 @@ export default function Interview() {
                 <div className="mic-check">
                   <div className="row between">
                     <b>Speech check</b>
-                    <meter
-                      min={0}
-                      max={1}
-                      value={level}
-                      aria-label="Microphone level"
-                    />
+                    <label className="input-level">
+                      Input level
+                      <meter id="check-level" min={0} max={1} value={level} />
+                    </label>
                   </div>
                   {inputSettings}
                   <small>
@@ -575,7 +635,7 @@ export default function Interview() {
                       <button
                         onClick={() => {
                           stopCheck();
-                          setTestResult("");
+                          setTestResult(lastCheck.current);
                         }}
                       >
                         Stop check
@@ -598,6 +658,7 @@ export default function Interview() {
                   </small>
                 </div>
               )}
+              {permissionNotice}
               <button
                 className="primary full"
                 disabled={busy || checking || !consent || !alias.trim()}
@@ -645,9 +706,12 @@ export default function Interview() {
                 }}
               >
                 <Wave
-                  active={["Speaking", "Listening", "Transcribing"].includes(
-                    status,
-                  )}
+                  active={[
+                    "Speaking",
+                    "Listening",
+                    "Hearing you",
+                    "Transcribing",
+                  ].includes(status)}
                 />
               </div>
               <p className="current-skill">{room.topic}</p>
@@ -660,21 +724,21 @@ export default function Interview() {
                     : "Just speak. I’ll wait when you pause. Say “repeat”, “clarify” or “skip”."
                   : "Type your answer below"}
               </small>
+              {permissionNotice}
               {spoken && (
                 <div className="captions">
                   <div className="row between wrap">
                     <b>Live transcript</b>
                     {room.gnani && (
-                      <meter
-                        min={0}
-                        max={1}
-                        value={level}
-                        aria-label="Live microphone level"
-                      />
+                      <label className="input-level">
+                        Input level
+                        <meter id="live-level" min={0} max={1} value={level} />
+                      </label>
                     )}
                     <label className="manual">
                       <input
                         type="checkbox"
+                        name="reviewBeforeSending"
                         checked={manual}
                         disabled={busy}
                         onChange={(e) => {
@@ -686,12 +750,50 @@ export default function Interview() {
                       Review before sending
                     </label>
                   </div>
-                  <p aria-live="polite">
-                    {caption ||
-                      (busy
-                        ? "Saving your answer…"
-                        : "Your words appear here after a short pause.")}
-                  </p>
+                  <div
+                    className="transcript-text"
+                    ref={transcript}
+                    role="log"
+                    aria-label="Your transcript"
+                    aria-live="polite"
+                  >
+                    {savingCaption ? (
+                      <>
+                        <small>
+                          {busy ? "Saving answer…" : "Unsaved answer"}
+                        </small>
+                        {savingCaption}
+                      </>
+                    ) : caption || preview ? (
+                      <>
+                        {caption}
+                        {preview && <span className="interim"> {preview}</span>}
+                      </>
+                    ) : status === "Hearing you" ? (
+                      "Hearing you… Your words will appear in short phrases."
+                    ) : status === "Transcribing" ? (
+                      "Transcribing your speech…"
+                    ) : room.history.length > 0 ? (
+                      <>
+                        <small>Last saved answer</small>
+                        {room.history[room.history.length - 1].answer}
+                      </>
+                    ) : (
+                      "Your words will appear here in short phrases."
+                    )}
+                  </div>
+                  {preview && (
+                    <small>Live preview · Waiting for confirmed words</small>
+                  )}
+                  {!preview &&
+                    caption &&
+                    (status === "Hearing you" || status === "Transcribing") && (
+                      <small role="status">
+                        {status === "Hearing you"
+                          ? "Hearing more…"
+                          : "Transcribing more…"}
+                      </small>
+                    )}
                   {room.gnani && (
                     <details className="voice-retry">
                       <summary>
@@ -737,7 +839,12 @@ export default function Interview() {
                   {caption && (
                     <button
                       className="primary"
-                      disabled={busy || status === "Transcribing"}
+                      disabled={
+                        busy ||
+                        status === "Transcribing" ||
+                        status === "Hearing you" ||
+                        !!preview
+                      }
                       onClick={() => audio.current?.finish()}
                     >
                       <Send />
@@ -750,18 +857,24 @@ export default function Interview() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    submit({ answer: text.trim(), method: "keyboard" });
+                    if (!cancelOpen.current && !busy)
+                      submit({ answer: text.trim(), method: "keyboard" });
                   }}
                 >
                   <textarea
+                    name="answer"
                     aria-label="Answer"
+                    disabled={voicePending}
                     value={text}
                     maxLength={4500}
                     placeholder="Your answer…"
                     onChange={(e) => setText(e.target.value)}
                     required
                   />
-                  <button className="primary" disabled={busy || !text.trim()}>
+                  <button
+                    className="primary"
+                    disabled={busy || voicePending || !text.trim()}
+                  >
                     <Send />
                     Send answer
                   </button>
@@ -795,7 +908,8 @@ export default function Interview() {
                   </button>
                 )}
                 <button
-                  disabled={busy}
+                  disabled={busy || voicePending}
+                  aria-busy={voicePending}
                   onClick={async () => {
                     if (spoken) {
                       if (caption) setText(caption);
@@ -826,7 +940,11 @@ export default function Interview() {
                     </>
                   )}
                 </button>
-                <button className="danger" disabled={busy} onClick={end}>
+                <button
+                  className="danger"
+                  disabled={busy || voicePending}
+                  onClick={end}
+                >
                   <PhoneOff />
                   End
                 </button>

@@ -12,6 +12,7 @@ type Callbacks = {
   playback: (ms: number, response: number | null) => void;
   lost: () => void;
   caption: (s: string) => void;
+  preview?: (s: string) => void;
   level: (v: number) => void;
 };
 
@@ -80,6 +81,9 @@ export class Duplex {
   private sources = new Set<AudioBufferSourceNode>();
   private request?: AbortController;
   private recognizer: any;
+  private localRecognizer: any;
+  private localResultCount = 0;
+  private previewFrom = 0;
   private epoch = 0;
   private talking = false;
   private useGnani = false;
@@ -190,7 +194,85 @@ export class Duplex {
       (window as any).webkitSpeechRecognition
     );
   }
+  private clearPreview() {
+    this.previewFrom = this.localResultCount;
+    this.cb.preview?.("");
+  }
+  private stopPreview() {
+    const r = this.localRecognizer;
+    this.localRecognizer = undefined;
+    if (r) {
+      r.onresult = null;
+      r.onend = null;
+      r.onerror = null;
+      try {
+        r.abort();
+      } catch {}
+    }
+    this.localResultCount = 0;
+    this.clearPreview();
+  }
+  // Opportunistic device-only interim words. Never use a network recognizer
+  // here, request another microphone, or put these words in the signed draft.
+  private async startPreview(current: () => boolean) {
+    const track = this.mic?.getAudioTracks()[0];
+    if (
+      !this.cb.preview ||
+      this.options.check ||
+      !track ||
+      track.readyState !== "live"
+    )
+      return;
+    try {
+      const R = this.browserAvailable();
+      if (
+        !R ||
+        typeof R.available !== "function" ||
+        !("processLocally" in R.prototype)
+      )
+        return;
+      for (const lang of ["en-IN", "en-US"]) {
+        const options = {
+          langs: [lang],
+          processLocally: true,
+          quality: "dictation",
+        };
+        const state = await R.available(options);
+        if (!current() || !this.providerReady || track.readyState !== "live")
+          return;
+        if (state !== "available") continue;
+        const r = new R();
+        r.processLocally = true;
+        if (r.processLocally !== true) return;
+        this.localRecognizer = r;
+        r.lang = lang;
+        r.interimResults = true;
+        r.continuous = true;
+        r.onresult = (e: any) => {
+          if (!current() || r !== this.localRecognizer) return;
+          this.localResultCount = e.results.length;
+          if (this.talking || !this.awaitingSpeech) return;
+          const part = Array.from(e.results as ArrayLike<any>)
+            .slice(this.previewFrom)
+            .map((x) => x[0].transcript.trim())
+            .join(" ");
+          this.cb.preview?.(part);
+        };
+        r.onerror = r.onend = () => {
+          if (r === this.localRecognizer) {
+            this.localRecognizer = undefined;
+            this.clearPreview();
+          }
+        };
+        r.start(track);
+        return;
+      }
+    } catch {
+      if (current()) this.stopPreview();
+    }
+  }
   private releaseMic() {
+    this.stopPreview();
     this.mic?.getTracks().forEach((t) => {
       t.onended = null;
       t.stop();
@@ -229,6 +311,7 @@ export class Duplex {
     clearTimeout(this.timer);
     this.stopOutput();
     this.ws?.close();
+    this.stopPreview();
     this.recognizer?.abort();
     if (this.node) this.node.port.onmessage = () => {};
     this.draft = undefined;
@@ -281,6 +364,7 @@ export class Duplex {
     this.draft = u;
     this.awaitingSpeech = this.pending.size > 0;
     this.cb.caption(u.answer);
+    if (this.awaitingSpeech) this.cb.status("Hearing you");
     this.schedule();
   }
   private onset() {
@@ -288,7 +372,7 @@ export class Duplex {
     this.awaitingSpeech = true;
     this.waitingSince = performance.now();
     clearTimeout(this.timer);
-    this.cb.status("Listening");
+    this.cb.status(this.options.check ? "Listening" : "Hearing you");
   }
   private browser(epoch: number) {
     const R = this.browserAvailable();
@@ -300,22 +384,31 @@ export class Duplex {
     const r = (this.recognizer = new R());
     r.lang = "en-IN";
     r.interimResults = true;
-    let done = false;
+    const prefix = this.draft?.answer || "";
+    let finalLine = "";
     r.onspeechstart = () => {
       if (this.epoch === epoch) this.onset();
     };
     r.onresult = (e: any) => {
-      if (epoch !== this.epoch || done) return;
-      const result = e.results[e.resultIndex];
-      const line = (
-        (this.draft?.answer || "") +
-        " " +
-        result[0].transcript
-      ).trim();
-      if (result.isFinal && line) {
-        done = true;
-        this.receive({ answer: line, method: "browser" });
-      } else this.cb.caption(line);
+      if (epoch !== this.epoch || this.recognizer !== r) return;
+      const results = Array.from(e.results as ArrayLike<any>);
+      const join = (final: boolean) =>
+        results
+          .filter((x) => !!x.isFinal === final)
+          .map((x) => x[0].transcript.trim())
+          .join(" ")
+          .trim();
+      const stable = join(true),
+        provisional = join(false);
+      if (stable && stable !== finalLine) {
+        finalLine = stable;
+        this.receive({
+          answer: (prefix + " " + stable).trim(),
+          method: "browser",
+        });
+      }
+      if (provisional && !this.awaitingSpeech) this.onset();
+      this.cb.preview?.(provisional);
     };
     let failed = false;
     r.onerror = (e: any) => {
@@ -332,6 +425,15 @@ export class Duplex {
       );
     };
     r.onend = () => {
+      if (this.epoch !== epoch || this.recognizer !== r) return;
+      this.cb.preview?.("");
+      if (this.awaitingSpeech && !failed) {
+        this.awaitingSpeech = false;
+        this.cb.status("Listening");
+        this.cb.warn(
+          "No final words came through. Please repeat the last phrase.",
+        );
+      }
       if (this.epoch === epoch && !failed)
         setTimeout(() => {
           if (this.epoch === epoch) this.browser(epoch);
@@ -468,6 +570,7 @@ export class Duplex {
           now - this.waitingSince > 30000)
       ) {
         this.pending.clear();
+        this.clearPreview();
         this.awaitingSpeech = false;
         waitingForFinal = 0;
         this.cb.status("Check transcript");
@@ -489,6 +592,7 @@ export class Duplex {
         quietSince = performance.now();
         if (!this.talking) this.cb.status("Listening");
         this.sample?.start();
+        if (!check) void this.startPreview(current);
       }
       if (event.type === "speech_start") {
         if (id) this.pending.add(id);
@@ -507,6 +611,7 @@ export class Duplex {
         else if (this.pending.size <= 1) this.pending.clear();
         waitingForFinal = 0;
         reviewTimerArmed = false;
+        this.clearPreview();
         if (event.type === "empty" || !event.text?.trim()) {
           const message =
             "Speech detected, but no words came through. Try Quiet voice or a different microphone.";
@@ -549,6 +654,7 @@ export class Duplex {
     socket.onclose = () => {
       if (!current()) return;
       this.providerReady = false;
+      this.stopPreview();
       clearTimeout(this.handshake);
       clearInterval(this.watchdog);
       this.pending.clear();
