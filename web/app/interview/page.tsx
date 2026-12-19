@@ -15,7 +15,7 @@ import {
   AudioLines,
 } from "lucide-react";
 import { Header, Wave, clock, id, request } from "../shared";
-import { Duplex, type Utterance } from "./voice";
+import { Duplex, type Profile, type Utterance } from "./voice";
 type Preview = {
   role: string;
   minutes: number;
@@ -60,46 +60,128 @@ export default function Interview() {
     [checking, setChecking] = useState(false),
     [testResult, setTestResult] = useState("");
   const manualRef = useRef(false);
-  const testStream = useRef<MediaStream | null>(null);
-  async function checkMic() {
-    if (!consent || checking) return;
+  const [input, setInput] = useState(""),
+    [profile, setProfile] = useState<Profile>("standard"),
+    [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const testAudio = useRef<Duplex | null>(null);
+  const checkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  function stopCheck() {
+    clearTimeout(checkTimer.current);
+    testAudio.current?.close();
+    testAudio.current = null;
+    setChecking(false);
+    setLevel(0);
+  }
+  async function checkMic(sample: boolean) {
+    if (!consent || checking || busy || !info?.gnani || testAudio.current)
+      return;
     setChecking(true);
-    setTestResult("");
-    let context: AudioContext | undefined;
+    setTestResult(
+      sample ? "Preparing the sample…" : "Waiting for microphone access…",
+    );
+    const { sid, device, invite } = endpoint.current;
+    function finishCheck(message: string) {
+      if (testAudio.current !== test) return;
+      stopCheck();
+      setTestResult(message);
+    }
+    const test = (testAudio.current = new Duplex(
+      sid,
+      device,
+      {
+        status: (state) => {
+          if (state === "Connecting") setTestResult("Connecting to Gnani…");
+          if (state === "Listening")
+            setTestResult(
+              sample
+                ? "Transcribing the sample…"
+                : "Speak now, then pause for a moment.",
+            );
+          if (state === "Transcribing") setTestResult("Transcribing…");
+        },
+        level: setLevel,
+        warn: setTestResult,
+        caption: () => {},
+        submit: () => {},
+        lost: () => {},
+        interrupt: () => {},
+        playback: () => {},
+      },
+      {
+        profile,
+        input,
+        devices: setDevices,
+        check: {
+          invite,
+          sample,
+          fail: finishCheck,
+          result: (line) =>
+            finishCheck(
+              (sample ? "Sample transcript" : "Gnani heard") +
+                " · “" +
+                line +
+                "”",
+            ),
+        },
+      },
+    ));
+    checkTimer.current = setTimeout(
+      () =>
+        finishCheck(
+          "Speech check timed out. Verify your connection and microphone permissions.",
+        ),
+      24000,
+    );
     try {
-      context = new AudioContext();
-      await context.resume();
-      const stream = (testStream.current =
-        await navigator.mediaDevices.getUserMedia({ audio: true }));
-      if (!active.current) return;
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 1024;
-      context.createMediaStreamSource(stream).connect(analyser);
-      const data = new Float32Array(1024);
-      let peak = 0;
-      for (let i = 0; i < 38 && active.current; i++) {
-        analyser.getFloatTimeDomainData(data);
-        const rms = Math.sqrt(
-          data.reduce((sum, v) => sum + v * v, 0) / data.length,
-        );
-        peak = Math.max(peak, rms);
-        setLevel(Math.min(1, 8 * rms));
-        await new Promise((r) => setTimeout(r, 80));
-      }
-      setTestResult(
-        peak > 0.013
-          ? "Microphone detected sound."
-          : "Little sound detected. Check the input device or try text.",
-      );
+      await test.open(true);
+      test.startCheck();
     } catch {
-      setTestResult("No microphone access. Check permissions or choose text.");
-    } finally {
-      testStream.current?.getTracks().forEach((t) => t.stop());
-      await context?.close();
-      setChecking(false);
-      setLevel(0);
+      finishCheck(
+        sample
+          ? "Sample unavailable. Check the connection or try again later."
+          : "Couldn’t open this microphone. Check permissions or try a different input.",
+      );
     }
   }
+  const inputSettings = (
+    <div className="voice-settings">
+      <label>
+        Microphone
+        <select
+          value={input}
+          disabled={checking || busy}
+          onChange={(e) => {
+            setInput(e.target.value);
+            setTestResult("");
+          }}
+        >
+          <option value="">System default</option>
+          {devices.map((m, i) => (
+            <option key={m.deviceId} value={m.deviceId}>
+              {m.label || "Input " + (i + 1)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Input profile
+        <select
+          disabled={checking || busy}
+          value={profile}
+          onChange={(e) => {
+            setProfile(e.target.value as Profile);
+            setTestResult("");
+          }}
+        >
+          <option value="standard">Standard</option>
+          <option value="quiet">Quiet voice</option>
+          <option value="noisy">Noisy room</option>
+        </select>
+      </label>
+    </div>
+  );
   const endpoint = useRef<Endpoint>({ sid: "", invite: "", device: "" }),
     live = useRef<Session | undefined>(undefined),
     deadline = useRef(0),
@@ -227,22 +309,27 @@ export default function Interview() {
     release();
     warn("");
     const { sid, device } = endpoint.current;
-    const d = (audio.current = new Duplex(sid, device, {
-      status: setStatus,
-      warn,
-      submit,
-      caption: setCaption,
-      level: setLevel,
-      interrupt: (ms) => {
-        metrics.current.interruptions++;
-        if (ms !== null) metrics.current.interruption_ms = ms;
+    const d = (audio.current = new Duplex(
+      sid,
+      device,
+      {
+        status: setStatus,
+        warn,
+        submit,
+        caption: setCaption,
+        level: setLevel,
+        interrupt: (ms) => {
+          metrics.current.interruptions++;
+          if (ms !== null) metrics.current.interruption_ms = ms;
+        },
+        playback: (ms, response) => {
+          metrics.current.playback_ms = ms;
+          metrics.current.response_ms = response;
+        },
+        lost: () => metrics.current.reconnects++,
       },
-      playback: (ms, response) => {
-        metrics.current.playback_ms = ms;
-        metrics.current.response_ms = response;
-      },
-      lost: () => metrics.current.reconnects++,
-    }));
+      { input, profile, devices: setDevices },
+    ));
     try {
       await d.open(gnani);
       setSpoken(true);
@@ -284,7 +371,7 @@ export default function Interview() {
     })().catch((e) => setError(e.message));
     const stop = () => {
       release();
-      testStream.current?.getTracks().forEach((t) => t.stop());
+      stopCheck();
     };
     window.addEventListener("pagehide", stop);
     const timer = setInterval(() => {
@@ -307,7 +394,7 @@ export default function Interview() {
     };
   }, []);
   async function begin() {
-    if (!info || !consent) return;
+    if (!info || !consent || testAudio.current) return;
     setBusy(true);
     setError("");
     try {
@@ -437,6 +524,7 @@ export default function Interview() {
               <div className="pills">
                 <button
                   className={spoken ? "selected" : ""}
+                  disabled={checking || busy}
                   onClick={() => setSpoken(true)}
                 >
                   <Mic />
@@ -444,6 +532,7 @@ export default function Interview() {
                 </button>
                 <button
                   className={!spoken ? "selected" : ""}
+                  disabled={checking || busy}
                   onClick={() => setSpoken(false)}
                 >
                   <Keyboard />
@@ -455,18 +544,18 @@ export default function Interview() {
                   type="checkbox"
                   checked={consent}
                   disabled={checking || busy}
-                  onChange={(e) => setConsent(e.target.checked)}
+                  onChange={(e) => {
+                    setConsent(e.target.checked);
+                    setTestResult("");
+                  }}
                 />
                 I understand this is AI and consent to transcript storage,
                 evaluation and audio processing if I use voice.
               </label>
-              {spoken && consent && (
+              {spoken && consent && info.gnani && (
                 <div className="mic-check">
                   <div className="row between">
-                    <button disabled={checking || busy} onClick={checkMic}>
-                      <Mic />
-                      {checking ? "Speak now…" : "Test microphone"}
-                    </button>
+                    <b>Speech check</b>
                     <meter
                       min={0}
                       max={1}
@@ -474,9 +563,38 @@ export default function Interview() {
                       aria-label="Microphone level"
                     />
                   </div>
-                  <small role="status">
+                  {inputSettings}
+                  <small>
+                    Say “I built a voice assistant using Python and a database.”
+                    Gnani transcribes this check without starting the interview
+                    or saving an answer. After granting access you can select
+                    another microphone.
+                  </small>
+                  <div className="row wrap check-actions">
+                    {checking ? (
+                      <button
+                        onClick={() => {
+                          stopCheck();
+                          setTestResult("");
+                        }}
+                      >
+                        Stop check
+                      </button>
+                    ) : (
+                      <>
+                        <button disabled={busy} onClick={() => checkMic(false)}>
+                          <Mic />
+                          Test microphone
+                        </button>
+                        <button disabled={busy} onClick={() => checkMic(true)}>
+                          Test with sample
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <small role="status" className="check-result">
                     {testResult ||
-                      "Three seconds on this device. No audio is sent."}
+                      "The sample uses generated speech and leaves your microphone off."}
                   </small>
                 </div>
               )}
@@ -546,6 +664,14 @@ export default function Interview() {
                 <div className="captions">
                   <div className="row between wrap">
                     <b>Live transcript</b>
+                    {room.gnani && (
+                      <meter
+                        min={0}
+                        max={1}
+                        value={level}
+                        aria-label="Live microphone level"
+                      />
+                    )}
                     <label className="manual">
                       <input
                         type="checkbox"
@@ -557,15 +683,57 @@ export default function Interview() {
                           audio.current?.setManual(e.target.checked);
                         }}
                       />
-                      Send manually
+                      Review before sending
                     </label>
                   </div>
                   <p aria-live="polite">
                     {caption ||
                       (busy
                         ? "Saving your answer…"
-                        : "Your words appear here as you speak.")}
+                        : "Your words appear here after a short pause.")}
                   </p>
+                  {room.gnani && (
+                    <details className="voice-retry">
+                      <summary>
+                        Missing words? Adjust microphone or retry
+                      </summary>
+                      {inputSettings}
+                      <small>
+                        Retry applies these settings and clears this draft. The
+                        question stays the same and the timer keeps running.
+                      </small>
+                      <button
+                        disabled={busy}
+                        onClick={async () => {
+                          if (
+                            caption &&
+                            !confirm(
+                              "Discard this draft and try the same question again?",
+                            )
+                          )
+                            return;
+                          const saved = caption;
+                          setBusy(true);
+                          try {
+                            if (await enable(true)) {
+                              audio.current?.setManual(manualRef.current);
+                              void audio.current?.ask(
+                                room.prompt,
+                                room.seq,
+                                "think",
+                                room.revision,
+                              );
+                            } else if (saved) setText(saved);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        <RotateCcw />
+                        Retry answer
+                      </button>
+                    </details>
+                  )}
                   {caption && (
                     <button
                       className="primary"

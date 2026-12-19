@@ -32,8 +32,48 @@ export function graceMs(text: string) {
   return phrase.split(/\s+/).length < 6 ? 1250 : 650;
 }
 
+export type Profile = "standard" | "quiet" | "noisy";
+type Options = {
+  profile?: Profile;
+  input?: string;
+  devices?: (mics: MediaDeviceInfo[]) => void;
+  check?: {
+    invite: string;
+    sample: boolean;
+    result: (text: string) => void;
+    fail: (why: string) => void;
+  };
+};
+
+// Capture immediately, even before the provider acknowledges the stream.
+// Trim leading silence only. If speech overflows, require candidate review.
+export class PreRoll {
+  private frames: ArrayBuffer[] = [];
+  private started = false;
+  lost = false;
+  push(frame: ArrayBuffer, rms: number) {
+    if (rms >= 55) this.started = true;
+    this.frames.push(frame);
+    if (this.frames.length > (this.started ? 75 : 8)) {
+      this.frames.shift();
+      if (this.started) this.lost = true;
+    }
+  }
+  drain(send: (frame: ArrayBuffer) => void) {
+    for (const f of this.frames) send(f);
+    this.frames = [];
+    this.started = false;
+    this.lost = false;
+  }
+}
+
 export class Duplex {
   private ctx?: AudioContext;
+  private sample?: AudioBufferSourceNode;
+  private providerReady = false;
+  private watchdog?: ReturnType<typeof setInterval>;
+  private handshake?: ReturnType<typeof setTimeout>;
+  private pending = new Set<string>();
   private mic?: MediaStream;
   private node?: AudioWorkletNode;
   private ws?: WebSocket;
@@ -57,17 +97,49 @@ export class Duplex {
     private room: string,
     private device: string,
     private cb: Callbacks,
+    private options: Options = {},
   ) {}
   async open(gnani: boolean) {
     this.useGnani = gnani;
     this.ctx = new AudioContext({ sampleRate: 16000 });
     await this.ctx.resume();
+    if (this.stopped) return;
     if (gnani) {
-      await this.ctx.audioWorklet.addModule("/mic.js");
+      const ctx = this.ctx;
+      await ctx.audioWorklet.addModule("/mic.js");
+      if (this.stopped) return;
+      const node = (this.node = new AudioWorkletNode(ctx, "pcm-frames"));
+      node.port.onmessage = () => {};
+      node.connect(ctx.destination);
+      const { profile = "standard", input, check } = this.options;
+      const gain = ctx.createGain();
+      gain.gain.value = profile === "quiet" ? 2 : 1;
+      gain.connect(node);
+      if (check?.sample) {
+        const controller = (this.request = new AbortController());
+        const res = await fetch("/api/room/" + this.room + "/sample", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + this.device,
+            "X-Invite": check.invite,
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) throw Error("Sample unavailable");
+        const buffer = await ctx.decodeAudioData(await res.arrayBuffer());
+        if (this.stopped) return;
+        const source = (this.sample = ctx.createBufferSource());
+        source.buffer = buffer;
+        const attenuate = ctx.createGain();
+        attenuate.gain.value = 0.25;
+        source.connect(attenuate).connect(gain);
+        return;
+      }
       this.mic = await navigator.mediaDevices.getUserMedia({
         audio: {
+          ...(input ? { deviceId: { exact: input } } : {}),
           echoCancellation: true,
-          noiseSuppression: true,
+          noiseSuppression: profile !== "quiet",
           autoGainControl: true,
           channelCount: 1,
         },
@@ -76,11 +148,41 @@ export class Duplex {
         this.releaseMic();
         return;
       }
-      this.node = new AudioWorkletNode(this.ctx, "pcm-frames");
-      this.ctx.createMediaStreamSource(this.mic).connect(this.node);
-      this.node.connect(this.ctx.destination);
+      const track = this.mic.getAudioTracks()[0];
+      track.onended = () => {
+        if (this.stopped) return;
+        const msg =
+          "Microphone disconnected. Reconnect it and retry, or switch to text.";
+        if (check) {
+          check.fail(msg);
+          return;
+        }
+        this.protect(msg);
+        this.cb.status("Microphone disconnected");
+      };
+      ctx.createMediaStreamSource(this.mic).connect(gain);
+      if (this.options.devices && navigator.mediaDevices.enumerateDevices)
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((devices) => {
+            if (!this.stopped)
+              this.options.devices?.(
+                devices.filter((d) => d.kind === "audioinput" && d.deviceId),
+              );
+          })
+          .catch(() => {});
     } else if (!this.browserAvailable())
       throw new Error("Speech recognition unavailable");
+  }
+  startCheck() {
+    if (!this.options.check || this.stopped || !this.useGnani) return;
+    this.cb.status("Connecting");
+    this.listen(0, this.epoch);
+  }
+  private protect(message: string) {
+    clearTimeout(this.timer);
+    this.blocked = true;
+    this.cb.warn(message);
   }
   private browserAvailable() {
     return (
@@ -89,7 +191,14 @@ export class Duplex {
     );
   }
   private releaseMic() {
-    this.mic?.getTracks().forEach((t) => t.stop());
+    this.mic?.getTracks().forEach((t) => {
+      t.onended = null;
+      t.stop();
+    });
+    if (this.sample) {
+      this.sample.disconnect();
+    }
+    this.sample = undefined;
     this.node?.disconnect();
     this.cb.level(0);
   }
@@ -113,11 +222,15 @@ export class Duplex {
   }
   pause() {
     this.epoch++;
+    this.providerReady = false;
+    this.pending.clear();
+    clearTimeout(this.handshake);
+    clearInterval(this.watchdog);
     clearTimeout(this.timer);
     this.stopOutput();
     this.ws?.close();
     this.recognizer?.abort();
-    if (this.node) this.node.port.onmessage = null;
+    if (this.node) this.node.port.onmessage = () => {};
     this.draft = undefined;
     this.blocked = false;
     this.awaitingSpeech = false;
@@ -166,7 +279,7 @@ export class Duplex {
   private receive(u: Utterance) {
     this.interrupt();
     this.draft = u;
-    this.awaitingSpeech = false;
+    this.awaitingSpeech = this.pending.size > 0;
     this.cb.caption(u.answer);
     this.schedule();
   }
@@ -243,68 +356,200 @@ export class Duplex {
         "/api/listen/" +
         this.room,
     ));
-    let connected = false,
-      failed = false,
+    const { profile = "standard", check } = this.options;
+    const current = () => this.epoch === epoch && this.ws === socket;
+    const queue = new PreRoll();
+    const threshold = { standard: 195, quiet: 115, noisy: 480 }[profile];
+    const missing =
+      "Some audio was lost. Check your caption before sending, or retry this answer.";
+    let failed = false,
       loud = 0,
       first = 0,
-      frames = 0;
-    const timer = setTimeout(() => {
-      if (!connected) socket.close();
+      frames = 0,
+      quietSince = performance.now(),
+      warned = false;
+    let localEnd = 0,
+      heardAt = 0,
+      waitingForFinal = 0;
+    this.providerReady = false;
+    this.handshake = setTimeout(() => {
+      if (current() && !this.providerReady) socket.close();
     }, 8500);
-    socket.onopen = () =>
-      socket.send(JSON.stringify({ device: this.device, seq, revision }));
-    socket.onmessage = (e) => {
-      if (epoch !== this.epoch || this.ws !== socket) return;
-      const event = JSON.parse(e.data);
-      if (event.type === "connected") {
-        connected = true;
-        clearTimeout(timer);
-        if (!this.talking) this.cb.status("Listening");
-        if (this.node)
-          this.node.port.onmessage = (frame) => {
-            if (
-              epoch !== this.epoch ||
-              socket.readyState !== 1 ||
-              socket.bufferedAmount > 64000
-            )
-              return;
-            socket.send(frame.data);
-            const data = new Int16Array(frame.data);
-            let energy = 0;
-            for (const value of data) energy += value * value;
-            const rms = Math.sqrt(energy / data.length),
-              now = performance.now();
-            if (++frames % 3 === 0) this.cb.level(Math.min(1, rms / 4700));
-            if (rms > 650) this.lastSpeech = now;
-            if (rms > 1200) {
-              if (loud++ === 0) first = now;
-              if (loud >= 3) {
-                this.interrupt(first);
-                if (this.draft && !this.awaitingSpeech) this.schedule();
-              }
-            } else loud = 0;
-          };
+    socket.onopen = () => {
+      if (current())
+        socket.send(
+          JSON.stringify({
+            device: this.device,
+            seq,
+            revision,
+            profile,
+            ...(check
+              ? { check: true, consent: true, invite: check.invite }
+              : {}),
+          }),
+        );
+    };
+    const write = (frame: ArrayBuffer) => {
+      if (socket.readyState !== 1 || socket.bufferedAmount > 96000) {
+        if (!this.blocked) this.protect(missing);
+        return;
       }
-      if (event.type === "speech_start") this.onset();
+      socket.send(frame);
+    };
+    if (this.node)
+      this.node.port.onmessage = ({ data }) => {
+        if (!current()) return;
+        const pcm = new Int16Array(data);
+        let energy = 0;
+        for (const value of pcm) energy += value * value;
+        const rms = Math.sqrt(energy / pcm.length),
+          now = performance.now();
+        if (++frames % 3 === 0)
+          this.cb.level(Math.min(1, Math.sqrt(rms / 4700)));
+        if (!this.providerReady) queue.push(data, rms);
+        else write(data);
+        if (rms > threshold) {
+          if (loud++ === 0) first = now;
+          if (loud >= 3) {
+            quietSince = now;
+            this.lastSpeech = now;
+            localEnd = now;
+            // Local energy can be noise. Only cut off TTS for a sustained,
+            // louder signal or a confirmed provider speech_start.
+            if (rms > Math.max(850, threshold * 3)) this.interrupt(first);
+            if (
+              this.draft &&
+              !this.awaitingSpeech &&
+              !this.hold &&
+              !this.blocked
+            ) {
+              clearTimeout(this.timer);
+              this.timer = setTimeout(() => {
+                if (!current() || this.awaitingSpeech || !this.draft) return;
+                if (localEnd > heardAt) {
+                  this.protect(
+                    "I heard more sound but got no more words. Check the caption or retry.",
+                  );
+                  this.cb.status("Check transcript");
+                }
+              }, 3500);
+            }
+          }
+        } else loud = 0;
+      };
+    this.watchdog = setInterval(() => {
+      if (!current() || !this.providerReady) return;
+      const now = performance.now();
+      if (this.talking) quietSince = now;
+      if (
+        !warned &&
+        !this.draft &&
+        !this.awaitingSpeech &&
+        !check &&
+        now - quietSince > 5500
+      ) {
+        warned = true;
+        this.cb.warn(
+          "Very little microphone input. Check mute and the input meter. Retry with Quiet voice if needed.",
+        );
+      }
+      if (
+        this.awaitingSpeech &&
+        ((waitingForFinal &&
+          now - waitingForFinal > 6500 &&
+          now - localEnd > 1500) ||
+          (now - this.waitingSince > 6500 && now - localEnd > 5500) ||
+          now - this.waitingSince > 30000)
+      ) {
+        this.pending.clear();
+        this.awaitingSpeech = false;
+        waitingForFinal = 0;
+        this.cb.status("Check transcript");
+        this.protect(
+          "No transcript arrived for the last phrase. Retry this answer or use text.",
+        );
+      }
+    }, 500);
+    socket.onmessage = (e) => {
+      if (!current()) return;
+      const event = JSON.parse(e.data);
+      const id =
+        event.utterance_id == null ? undefined : String(event.utterance_id);
+      if (event.type === "connected" && !this.providerReady) {
+        this.providerReady = true;
+        clearTimeout(this.handshake);
+        if (queue.lost) this.protect(missing);
+        queue.drain(write);
+        quietSince = performance.now();
+        if (!this.talking) this.cb.status("Listening");
+        this.sample?.start();
+      }
+      if (event.type === "speech_start") {
+        if (id) this.pending.add(id);
+        waitingForFinal = 0;
+        this.onset();
+      }
       if (event.type === "processing") {
+        if (id) this.pending.add(id);
         clearTimeout(this.timer);
         this.awaitingSpeech = true;
-        this.waitingSince = performance.now();
+        this.waitingSince = waitingForFinal = performance.now();
         this.cb.status("Transcribing");
       }
-      if (event.type === "transcript")
+      if (event.type === "empty" || event.type === "transcript") {
+        if (id) this.pending.delete(id);
+        else if (this.pending.size <= 1) this.pending.clear();
+        waitingForFinal = 0;
+        heardAt = performance.now();
+        if (event.type === "empty" || !event.text?.trim()) {
+          const message =
+            "Speech detected, but no words came through. Try Quiet voice or a different microphone.";
+          if (check) {
+            check.fail(message);
+            return;
+          }
+          this.awaitingSpeech = this.pending.size > 0;
+          if (this.draft) this.protect(message);
+          else this.cb.warn(message);
+          this.cb.status("Listening");
+          return;
+        }
+        if (check) {
+          check.result(event.text);
+          return;
+        }
+        if (warned && !this.blocked) this.cb.warn("");
         this.receive({
           answer: event.text,
           method: "gnani",
           signature: event.signature,
           recognition_ms: Math.max(0, Math.round(event.ms || 0)),
         });
-      if (event.type === "unavailable" || event.type === "too_long")
+        if (this.blocked) this.cb.status("Check transcript");
+      }
+      if (["unavailable", "too_long", "quota"].includes(event.type)) {
         failed = true;
+        if (check)
+          check.fail(
+            event.type === "quota"
+              ? "Speech budget reached. Try again later."
+              : "Gnani could not connect. Try again or use text.",
+          );
+      }
     };
     socket.onclose = () => {
-      clearTimeout(timer);
-      if (epoch !== this.epoch || this.ws !== socket) return;
+      if (!current()) return;
+      this.providerReady = false;
+      clearTimeout(this.handshake);
+      clearInterval(this.watchdog);
+      this.pending.clear();
+      this.awaitingSpeech = false;
+      if (check) {
+        check.fail(
+          "No words came through. Check mute, choose Quiet voice or try another input.",
+        );
+        return;
+      }
       this.cb.lost();
       if (this.draft) {
         clearTimeout(this.timer);
@@ -346,7 +591,13 @@ export class Duplex {
     this.lastSpeech = 0;
     this.endMark = 0;
     this.talking = repair !== "think" && repair !== "echo";
-    this.cb.status(this.talking ? "Preparing audio" : "Listening");
+    this.cb.status(
+      this.talking
+        ? "Preparing audio"
+        : this.useGnani && !this.fallback
+          ? "Connecting"
+          : "Listening",
+    );
     this.listen(seq, epoch, 0, revision);
     if (!this.talking) return;
     let began = false;
@@ -366,7 +617,7 @@ export class Duplex {
       if (current()) {
         this.talking = false;
         this.cb.status(
-          this.useGnani && !this.fallback && this.ws?.readyState !== 1
+          this.useGnani && !this.fallback && !this.providerReady
             ? "Connecting"
             : "Listening",
         );
