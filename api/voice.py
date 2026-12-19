@@ -263,7 +263,14 @@ async def stream(
                     if m.get("utterance_id") is not None:
                         event["utterance_id"] = str(m["utterance_id"])
                     await ws.send_json(event)
-                if kind == "transcript" and m.get("is_final", True):
+                if kind == "transcript" and not m.get("is_final", True):
+                    # Some models supply interim words. Never give an interim
+                    # hypothesis a proof or consume its final segment ID.
+                    partial = (m.get("text") or "").strip()
+                    if partial and not check:
+                        await ws.send_json({"type": "preview", "text": partial[:4500]})
+                    continue
+                if kind == "transcript":
                     phrase = (m.get("text") or "").strip()
                     if not new_segment(m, seen):
                         continue
