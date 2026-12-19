@@ -721,7 +721,7 @@ export default function Interview() {
                 {spoken
                   ? manual
                     ? "Send when ready · A pause will not submit your answer"
-                    : "Just speak. I’ll wait when you pause. Say “repeat”, “clarify” or “skip”."
+                    : "Keep speaking to add more. I’ll wait at least 2.5 seconds after each caption. Say “repeat”, “clarify” or “skip”."
                   : "Type your answer below"}
               </small>
               {permissionNotice}
@@ -770,7 +770,7 @@ export default function Interview() {
                         {preview && <span className="interim"> {preview}</span>}
                       </>
                     ) : status === "Hearing you" ? (
-                      "Hearing you… Your words will appear in short phrases."
+                      "Hearing you… Pause briefly to see your words."
                     ) : status === "Transcribing" ? (
                       "Transcribing your speech…"
                     ) : room.history.length > 0 ? (
@@ -779,7 +779,7 @@ export default function Interview() {
                         {room.history[room.history.length - 1].answer}
                       </>
                     ) : (
-                      "Your words will appear here in short phrases."
+                      "Captions appear when you pause or after 20 seconds of continuous speech."
                     )}
                   </div>
                   {preview && (

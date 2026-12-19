@@ -28,9 +28,9 @@ export function graceMs(text: string) {
     ) ||
     /[,—-]$/.test(phrase)
   )
-    return 2300;
+    return 3500;
   if (/^(skip|pass|repeat|next question|repeat that)$/.test(phrase)) return 250;
-  return phrase.split(/\s+/).length < 6 ? 1250 : 650;
+  return phrase.split(/\s+/).length < 6 ? 3000 : 2500;
 }
 
 export type Profile = "standard" | "quiet" | "noisy";
@@ -75,6 +75,12 @@ export class Duplex {
   private watchdog?: ReturnType<typeof setInterval>;
   private handshake?: ReturnType<typeof setTimeout>;
   private pending = new Set<string>();
+  // Some gateways omit utterance_id on speech_start and include it on the final.
+  private anonymousStarts = 0;
+  private clearPending() {
+    this.pending.clear();
+    this.anonymousStarts = 0;
+  }
   private mic?: MediaStream;
   private node?: AudioWorkletNode;
   private ws?: WebSocket;
@@ -115,10 +121,7 @@ export class Duplex {
       const node = (this.node = new AudioWorkletNode(ctx, "pcm-frames"));
       node.port.onmessage = () => {};
       node.connect(ctx.destination);
-      const { profile = "standard", input, check } = this.options;
-      const gain = ctx.createGain();
-      gain.gain.value = profile === "quiet" ? 2 : 1;
-      gain.connect(node);
+      const { input, check } = this.options;
       if (check?.sample) {
         const controller = (this.request = new AbortController());
         const res = await fetch("/api/room/" + this.room + "/sample", {
@@ -136,14 +139,14 @@ export class Duplex {
         source.buffer = buffer;
         const attenuate = ctx.createGain();
         attenuate.gain.value = 0.25;
-        source.connect(attenuate).connect(gain);
+        source.connect(attenuate).connect(node);
         return;
       }
       this.mic = await navigator.mediaDevices.getUserMedia({
         audio: {
           ...(input ? { deviceId: { exact: input } } : {}),
           echoCancellation: true,
-          noiseSuppression: profile !== "quiet",
+          noiseSuppression: true,
           autoGainControl: true,
           channelCount: 1,
         },
@@ -164,7 +167,8 @@ export class Duplex {
         this.protect(msg);
         this.cb.status("Microphone disconnected");
       };
-      ctx.createMediaStreamSource(this.mic).connect(gain);
+      // The capture device already applies automatic gain. Preserve headroom.
+      ctx.createMediaStreamSource(this.mic).connect(node);
       if (this.options.devices && navigator.mediaDevices.enumerateDevices)
         void navigator.mediaDevices
           .enumerateDevices()
@@ -305,7 +309,7 @@ export class Duplex {
   pause() {
     this.epoch++;
     this.providerReady = false;
-    this.pending.clear();
+    this.clearPending();
     clearTimeout(this.handshake);
     clearInterval(this.watchdog);
     clearTimeout(this.timer);
@@ -362,7 +366,7 @@ export class Duplex {
   private receive(u: Utterance) {
     this.interrupt();
     this.draft = u;
-    this.awaitingSpeech = this.pending.size > 0;
+    this.awaitingSpeech = this.pending.size > 0 || this.anonymousStarts > 0;
     this.cb.caption(u.answer);
     if (this.awaitingSpeech) this.cb.status("Hearing you");
     this.schedule();
@@ -477,7 +481,7 @@ export class Duplex {
     this.providerReady = false;
     this.handshake = setTimeout(() => {
       if (current() && !this.providerReady) socket.close();
-    }, 8500);
+    }, 22000);
     socket.onopen = () => {
       if (current())
         socket.send(
@@ -566,10 +570,12 @@ export class Duplex {
         ((waitingForFinal &&
           now - waitingForFinal > 6500 &&
           now - localEnd > 1500) ||
-          (now - this.waitingSince > 6500 && now - localEnd > 5500) ||
+          (!waitingForFinal &&
+            now - this.waitingSince > 25000 &&
+            now - localEnd > 5500) ||
           now - this.waitingSince > 30000)
       ) {
-        this.pending.clear();
+        this.clearPending();
         this.clearPreview();
         this.awaitingSpeech = false;
         waitingForFinal = 0;
@@ -596,19 +602,28 @@ export class Duplex {
       }
       if (event.type === "speech_start") {
         if (id) this.pending.add(id);
+        else this.anonymousStarts++;
         waitingForFinal = 0;
         this.onset();
       }
       if (event.type === "processing") {
-        if (id) this.pending.add(id);
+        if (id && !this.pending.has(id)) {
+          if (this.anonymousStarts > 0) this.anonymousStarts--;
+          this.pending.add(id);
+        }
         clearTimeout(this.timer);
         this.awaitingSpeech = true;
         this.waitingSince = waitingForFinal = performance.now();
         this.cb.status("Transcribing");
       }
       if (event.type === "empty" || event.type === "transcript") {
-        if (id) this.pending.delete(id);
-        else if (this.pending.size <= 1) this.pending.clear();
+        if (!id || !this.pending.delete(id)) {
+          if (this.anonymousStarts > 0) this.anonymousStarts--;
+          else if (!id && this.pending.size > 0) {
+            const oldest = this.pending.values().next().value;
+            if (oldest !== undefined) this.pending.delete(oldest);
+          }
+        }
         waitingForFinal = 0;
         reviewTimerArmed = false;
         this.clearPreview();
@@ -619,7 +634,8 @@ export class Duplex {
             check.fail(message);
             return;
           }
-          this.awaitingSpeech = this.pending.size > 0;
+          this.awaitingSpeech =
+            this.pending.size > 0 || this.anonymousStarts > 0;
           if (this.draft) this.protect(message);
           else {
             warned = true;
@@ -657,7 +673,7 @@ export class Duplex {
       this.stopPreview();
       clearTimeout(this.handshake);
       clearInterval(this.watchdog);
-      this.pending.clear();
+      this.clearPending();
       this.awaitingSpeech = false;
       if (check) {
         check.fail(
