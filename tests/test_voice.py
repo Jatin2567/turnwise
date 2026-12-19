@@ -8,6 +8,12 @@ import httpx
 from api import agent, voice
 
 
+def client_returning(response):
+    # Keep mocked provider calls fully offline, including on machines with a system proxy.
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: response))
+    return patch.object(httpx, "AsyncClient", return_value=client)
+
+
 class SpeechTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.session = {"id": "room-a", "turns": [], "seal": "test-secret"}
@@ -76,7 +82,7 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         denied = httpx.Response(
             403, request=httpx.Request("POST", "https://provider.invalid/")
         )
-        with patch.object(httpx.AsyncClient, "post", return_value=denied):
+        with client_returning(denied):
             finding = await agent.extract(self.state, "test")
         self.assertEqual("unreviewed", finding["level"])
         self.assertEqual(self.state["answer"], finding["quote"])
@@ -94,7 +100,7 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             request=httpx.Request("POST", "https://provider.invalid/"),
             json={"choices": [{"message": {"content": json.dumps(raw)}}]},
         )
-        with patch.object(httpx.AsyncClient, "post", return_value=response):
+        with client_returning(response):
             finding = await agent.extract(self.state, "test")
         self.assertEqual("partial", finding["level"])
         self.assertIn(finding["quote"], self.state["answer"])
@@ -115,7 +121,7 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             request=httpx.Request("POST", "https://provider.invalid/"),
         )
         with (
-            patch.object(httpx.AsyncClient, "post", return_value=bad),
+            client_returning(bad),
             self.assertRaises(ValueError),
         ):
             await voice.speak("Example prompt")

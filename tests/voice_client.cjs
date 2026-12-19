@@ -383,3 +383,193 @@ test("steady noise cannot keep resetting the caption review deadline", (t) => {
   });
   assert.notEqual(voice.timer, review);
 });
+
+test("health and interview start omit empty credentials while private calls keep their token", async () => {
+  const shared = fs.readFileSync(
+    path.join(__dirname, "../web/app/shared.tsx"),
+    "utf8",
+  );
+  const code = ts.transpileModule(shared, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.React,
+      target: ts.ScriptTarget.ES2020,
+    },
+  }).outputText;
+  const seen = [],
+    client = {};
+  const fetchMock = async (url, options) => {
+    seen.push(options.headers);
+    return new Response("{}");
+  };
+  new Function("exports", "require", "fetch", code)(
+    client,
+    () => ({}),
+    fetchMock,
+  );
+  await client.request("health", "");
+  await client.request("room/test/start", "   ", {});
+  await client.request("capacity", "abc");
+  assert.deepEqual(
+    seen.map((h) => h.Authorization),
+    [undefined, undefined, "Bearer abc"],
+  );
+  assert.equal("Authorization" in seen[0], false);
+});
+test("device-only words are provisional, disappear on confirmation and never become evidence", async (t) => {
+  const { voice, socket, sent, events } = simulateMic(t);
+  const track = { readyState: "live" };
+  voice.mic = { getAudioTracks: () => [track] };
+  let previewer,
+    asked,
+    provisional = "",
+    displayed = "";
+  voice.cb.preview = (text) => (provisional = text);
+  voice.cb.caption = (text) => (displayed = text);
+  window.SpeechRecognition = class {
+    static async available(options) {
+      asked = options;
+      return "available";
+    }
+    get processLocally() {
+      return this.local;
+    }
+    set processLocally(v) {
+      this.local = v;
+    }
+    abort() {}
+    start(input) {
+      assert.equal(input, track);
+      previewer = this;
+    }
+  };
+  t.after(() => {
+    delete window.SpeechRecognition;
+  });
+  socket.event("connected");
+  await Promise.resolve();
+  assert.equal(asked.processLocally, true);
+  assert.equal(previewer.processLocally, true);
+  socket.event("speech_start", { utterance_id: "one" });
+  assert.ok(events.includes("Hearing you"));
+  const late = previewer.onresult;
+  late({ results: [[{ transcript: "draft cache" }]] });
+  assert.equal(provisional, "draft cache");
+  voice.finish();
+  assert.equal(sent.length, 0);
+  socket.event("transcript", {
+    utterance_id: "one",
+    text: "I cached requests.",
+    signature: "server",
+  });
+  assert.equal(provisional, "");
+  assert.equal(displayed, "I cached requests.");
+  voice.finish();
+  assert.equal(sent[0].answer, "I cached requests.");
+  assert.equal(sent[0].signature, "server");
+  voice.pause();
+  late({ results: [[{ transcript: "old recognition" }]] });
+  assert.equal(provisional, "");
+});
+test("no cloud preview or download if the local speech pack is unavailable", async (t) => {
+  const { voice, socket } = simulateMic(t);
+  voice.mic = { getAudioTracks: () => [{ readyState: "live" }] };
+  voice.cb.preview = () => {};
+  let starts = 0;
+  window.SpeechRecognition = class {
+    static async available() {
+      return "downloadable";
+    }
+    get processLocally() {
+      return false;
+    }
+    start() {
+      starts++;
+    }
+  };
+  t.after(() => delete window.SpeechRecognition);
+  socket.event("connected");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(starts, 0);
+});
+test("cancel while permission is pending stops late input without connecting it", async (t) => {
+  const { voice } = session();
+  const previous = Object.getOwnPropertyDescriptor(global, "navigator");
+  const { AudioContext, AudioWorkletNode } = global;
+  let grant,
+    stops = 0,
+    connections = 0;
+  global.AudioContext = class {
+    resume() {}
+    close() {}
+    audioWorklet = { addModule: async () => {} };
+    createMediaStreamSource() {
+      connections++;
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: {}, connect() {} };
+    }
+  };
+  global.AudioWorkletNode = class {
+    port = {};
+    connect() {}
+    disconnect() {}
+  };
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () => new Promise((resolve) => (grant = resolve)),
+      },
+    },
+  });
+  t.after(() => {
+    Object.assign(global, { AudioContext, AudioWorkletNode });
+    if (previous) Object.defineProperty(global, "navigator", previous);
+    else delete global.navigator;
+  });
+  const waiting = voice.open(true);
+  await new Promise((r) => setImmediate(r));
+  voice.close();
+  grant({
+    getTracks: () => [
+      {
+        stop() {
+          stops++;
+        },
+      },
+    ],
+  });
+  await waiting;
+  assert.equal(stops, 1);
+  assert.equal(connections, 0);
+});
+test("browser fallback retains all results and keeps an interim tail out of submitted answers", (t) => {
+  const { voice, sent } = session();
+  let recognizer,
+    preview = "",
+    caption = "";
+  voice.cb.preview = (s) => (preview = s);
+  voice.cb.caption = (s) => (caption = s);
+  window.SpeechRecognition = class {
+    start() {
+      recognizer = this;
+    }
+    abort() {}
+  };
+  t.after(() => {
+    voice.pause();
+    delete window.SpeechRecognition;
+  });
+  voice.browser(voice.epoch);
+  const part = (s, isFinal) => Object.assign([{ transcript: s }], { isFinal });
+  recognizer.onresult({ results: [part("I used", true), part("red", false)] });
+  assert.equal(caption, "I used");
+  assert.equal(preview, "red");
+  voice.finish();
+  assert.equal(sent.length, 0);
+  recognizer.onresult({ results: [part("I used", true), part("Redis", true)] });
+  voice.finish();
+  assert.equal(sent[0].answer, "I used Redis");
+});

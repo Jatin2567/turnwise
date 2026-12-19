@@ -43,6 +43,43 @@ class Capture(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_caption_order_uses_onset_not_delivery_time(self):
+        self.assertEqual(voice.headers()["x-max-speech-s"], "5")
+        events = []
+
+        class Client:
+            async def receive_bytes(self):
+                await asyncio.sleep(10)
+
+            async def send_json(self, event):
+                events.append(event)
+
+        class Provider:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def __aiter__(self):
+                for uid in ("first", "second"):
+                    yield json.dumps({"type": "speech_start", "utterance_id": uid})
+                for uid in ("second", "first"):
+                    yield json.dumps(
+                        {
+                            "type": "transcript",
+                            "utterance_id": uid,
+                            "text": uid,
+                            "segment_id": uid,
+                        }
+                    )
+
+        session = {"id": "test", "turns": [], "seal": "fake"}
+        with patch.object(voice, "connect", return_value=Provider()):
+            await voice.stream(Client(), session, 1)
+        self.assertEqual(events[-1]["text"], "first second")
+        self.assertEqual(events[-1]["signature"], voice.proof(session, "first second"))
+
     async def test_backlog_relay_and_unsigned_check(self):
         frames = []
         events = []
