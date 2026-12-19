@@ -73,26 +73,28 @@ export default function Architecture() {
           <p>
             The browser streams 16 kHz mono PCM in 32 ms frames over a
             WebSocket. It can hold up to 2.4 seconds of opening speech while
-            Prisma connects. FastAPI paces those frames and chooses a speech
-            threshold for the selected input profile. The relay logs frame and
-            transcript counts, peak level and gaps without logging audio or
-            words. A speech onset stops playback locally. Each new turn cancels
-            stale playback and opens a fresh recognition stream. Timbre sends
-            small audio chunks over SSE. FastAPI relays 16 kHz PCM for scheduled
-            playback. A WAV retry is possible before playback begins.
+            Prisma connects. FastAPI waits for provider readiness and paces
+            those frames. The input profile adjusts local interruption
+            sensitivity. Browser noise suppression and automatic gain control
+            stay enabled. The relay logs frame and transcript counts, peak level
+            and gaps without logging audio or words. A speech onset stops
+            playback locally. Each new turn cancels stale playback and opens a
+            fresh recognition stream. Timbre sends small audio chunks over SSE.
+            FastAPI relays 16 kHz PCM for scheduled playback. A WAV retry is
+            possible before playback begins.
           </p>
           <p>
             Prisma segments accumulate into a signed draft. Each active
             utterance holds submission until its transcript arrives. Missing
-            words or a buffer overflow can require candidate review. A short
-            grace period extends when a sentence sounds unfinished. Resumed
-            speech cancels submission and candidates can choose manual sending.
-            Repeat, clarification and thinking requests leave the evidence
-            unchanged. The server binds the exact text to the session and
-            question with a signature. Browser recognition and typed answers
-            have separate, unverified labels. A verified segment confirms its
-            source only. It cannot prove who spoke or whether they used
-            assistance.
+            words or a buffer overflow can require candidate review. A 600 ms
+            pause or 20 seconds of speech closes a segment. Ordinary answers
+            wait another 2.5 to 3.5 seconds after transcription. Resumed speech
+            cancels submission and candidates can choose manual sending. Repeat,
+            clarification and thinking requests leave the evidence unchanged.
+            The server binds the exact text to the session and question with a
+            signature. Browser recognition and typed answers have separate,
+            unverified labels. A verified segment confirms its source only. It
+            cannot prove who spoke or whether they used assistance.
           </p>
         </section>
         <section className="panel">
