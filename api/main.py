@@ -82,6 +82,10 @@ async def guard(request: Request, call_next):
     response.headers["Permissions-Policy"] = "camera=(), microphone=(self)"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+    elif not request.url.path.startswith("/_next/static/"):
+        # Revalidate HTML and the unversioned worklet after each release.
+        # Hashed Next.js chunks remain cacheable.
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 
