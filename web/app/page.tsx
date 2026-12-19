@@ -242,6 +242,7 @@ function Review({ s, onUpdate }: { s: Screen; onUpdate: (s: Screen) => void }) {
               required
               minLength={5}
               maxLength={1200}
+              name="reviewReason"
               aria-label="Reason"
               placeholder="Which answer informed your decision?"
               value={reason}
@@ -484,6 +485,7 @@ export default function Workspace() {
                   <label>
                     Role
                     <input
+                      name="role"
                       value={role}
                       maxLength={85}
                       onChange={(e) => {
@@ -496,6 +498,7 @@ export default function Workspace() {
                     <label>
                       Experience
                       <select
+                        name="experience"
                         value={level}
                         onChange={(e) => {
                           setLevel(e.target.value);
@@ -510,6 +513,7 @@ export default function Workspace() {
                     <label>
                       Time limit
                       <select
+                        name="duration"
                         value={minutes}
                         onChange={(e) => {
                           setMinutes(+e.target.value);
@@ -530,6 +534,7 @@ export default function Workspace() {
                     <textarea
                       maxLength={3200}
                       rows={4}
+                      name="jobDescription"
                       value={description}
                       placeholder="For example, build a voice assistant with React and FastAPI. Focus on interruptions, reconnects and answer quality."
                       onChange={(e) => {
@@ -615,6 +620,7 @@ export default function Workspace() {
                                 ["name", "question", "probe", "rubric"] as const
                               ).map((k, j) => {
                                 const attrs = {
+                                  name: `criteria[${i}].${k}`,
                                   value: c[k],
                                   maxLength: [65, 340, 260, 300][j],
                                   onChange: (
@@ -805,6 +811,7 @@ export default function Workspace() {
                       readOnly
                       value={url(selected)}
                       onFocus={(e) => e.target.select()}
+                      name="interviewLink"
                       aria-label="Interview link"
                     />
                     <div className="row wrap">

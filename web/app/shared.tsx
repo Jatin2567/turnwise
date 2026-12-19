@@ -67,7 +67,7 @@ export async function request<T>(
     cache: "no-store",
     headers: {
       "Content-Type": "application/json",
-      Authorization: "Bearer " + token,
+      ...(token.trim() ? { Authorization: "Bearer " + token.trim() } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(12500),

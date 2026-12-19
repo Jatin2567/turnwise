@@ -910,8 +910,16 @@ dd {
   display: block;
   margin-top: 5px;
 }
-.mic-check meter {
-  width: 34%;
+.input-level {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #525975;
+  font-weight: 550;
+}
+.input-level meter {
+  width: clamp(62px, 14vw, 104px);
   accent-color: #4ca78e;
 }
 .topic-progress {
@@ -932,7 +940,9 @@ dd {
   background: #fcfcff;
   font-size: 14px;
 }
-.captions p {
+.captions .transcript-text {
+  overflow-wrap: anywhere;
+  min-height: 2em;
   margin: 9px 0 0;
   max-height: 165px;
   overflow: auto;
@@ -1183,16 +1193,86 @@ mark {
   text-overflow: ellipsis;
 }
 .check-actions {
-  margin-top: 10px;
-  gap: 8px;
+  margin: 14px 0 10px;
+  gap: 12px 18px;
+}
+.check-actions button {
+  font-size: 14px;
+  min-height: 40px;
+  justify-content: center;
+  border: 1px solid #d8d5ef;
+  border-radius: 10px;
+  background: white;
+  padding: 9px 13px;
+  gap: 7px;
+}
+.check-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--tint);
+}
+@media (max-width: 520px) {
+  .check-actions button {
+    width: 100%;
+  }
+  .check-actions {
+    gap: 12px;
+  }
+  .stage .row.between {
+    flex-wrap: wrap;
+  }
 }
 .mic-check .check-result {
   color: var(--text);
   overflow-wrap: anywhere;
 }
-.captions meter {
-  width: 95px;
-  accent-color: #4ca78e;
+.transcript-text small {
+  display: block;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.transcript-text .interim {
+  color: #6353a5;
+  font-style: italic;
+}
+.permission-notice,
+.permission-notice span {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.permission-notice {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin: 16px 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  text-align: left;
+  color: #504097;
+  background: var(--tint);
+  font-size: 14px;
+}
+.permission-notice button {
+  font-weight: 600;
+  padding: 6px 10px;
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.permission-spinner {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  animation: permission-spin 1s linear infinite;
+}
+@keyframes permission-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .permission-spinner {
+    animation: none;
+  }
 }
 .voice-retry {
   font-size: 13px;
