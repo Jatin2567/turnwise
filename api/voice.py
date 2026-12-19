@@ -93,7 +93,8 @@ def headers(session=None, profile="standard"):
         "x-min-energy-threshold": energy,
         "x-min-speech-ms": "110" if profile != "noisy" else "170",
         "x-min-silence-ms": "780",
-        "x-max-speech-s": "18",
+        # Prisma emits final segments. Deliver long answers incrementally.
+        "x-max-speech-s": "5",
         "x-idle-timeout-sec": "120",
         "format": "transcribe",
         "topic": "Professional interview about project experience and technical decisions",
@@ -265,11 +266,21 @@ async def stream(
                 await upstream.send(chunk)
 
         async def receive():
-            transcript = ""
+            # A later segment may finish decoding first. Keep speech-start order.
+            order: dict[str, int] = {}
+            phrases: dict[int, list[str]] = {}
             seen = set()
+            total = 0
             async for raw in upstream:
                 m = json.loads(raw)
                 kind = m.get("type")
+                uid = m.get("utterance_id")
+                if uid is not None and kind in (
+                    "speech_start",
+                    "processing",
+                    "transcript",
+                ):
+                    order.setdefault(str(uid), len(order))
                 if kind == "error":
                     raise ValueError("Speech service declined request")
                 if kind in ("speech_start", "processing", "connected"):
@@ -299,10 +310,17 @@ async def stream(
                         continue
                     if phrase:
                         stats["segments"] += 1
-                        transcript = (transcript + " " + phrase).strip()
-                        if len(transcript) > 4500:
+                        total += len(phrase) + (1 if total else 0)
+                        if total > 4500:
                             await ws.send_json({"type": "too_long"})
                             return
+                        index = order[str(uid)] if uid is not None else len(order)
+                        if uid is None:
+                            order[f"untracked-{index}"] = index
+                        phrases.setdefault(index, []).append(phrase)
+                        transcript = " ".join(
+                            part for n in sorted(phrases) for part in phrases[n]
+                        )
                         await ws.send_json(
                             {
                                 "type": "transcript",
