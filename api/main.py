@@ -524,11 +524,50 @@ async def audio(
         raise HTTPException(503, "Timbre unavailable") from None
 
 
+def check_access(sid, invite, device_digest):
+    session = db.fetch(sid)
+    if not secrets.compare_digest(digest(session["invite"]), digest(invite)):
+        raise HTTPException(403, "Invalid invitation.")
+    if session["start"] and (
+        ended(session) or not hmac.compare_digest(session["device"], device_digest)
+    ):
+        raise HTTPException(403, "Speech check unavailable.")
+    return session
+
+
+@app.post("/api/room/{sid}/sample")
+async def sample(sid: str, x_invite: str = Header(), device=workspace_auth):
+    await worker(check_access, sid, x_invite, device)
+    limit("sample:" + sid, 3, 300)
+    if not voice.key() or not await worker(
+        db.reserve, "speech", len(voice.SAMPLE), 24000
+    ):
+        raise HTTPException(429, "Speech budget unavailable.")
+    try:
+        return Response(await voice.speak(voice.SAMPLE), media_type="audio/wav")
+    except Exception as exc:  # noqa: BLE001 - sanitize provider errors
+        log.warning("sample_unavailable type=%s", type(exc).__name__)
+        raise HTTPException(503, "Sample audio unavailable.") from None
+
+
 @app.websocket("/api/listen/{sid}")
 async def listen(ws: WebSocket, sid: str):
     await ws.accept()
     try:
         auth = await asyncio.wait_for(ws.receive_json(), 5)
+        profile = auth.get("profile", "standard")
+        if profile not in voice.PROFILES or not voice.key():
+            raise ValueError
+        if auth.get("check") is True:
+            if auth.get("consent") is not True:
+                raise ValueError
+            s = await worker(check_access, sid, auth["invite"], digest(auth["device"]))
+            limit("check:" + sid, 5, 300)
+            if not await worker(db.reserve, "listen", 10, 3600):
+                await ws.send_json({"type": "quota"})
+                return
+            await voice.stream(ws, s, 14, metered=True, profile=profile, check=True)
+            return
         s = await worker(authorized, sid, digest(auth["device"]), True)
         if (
             not voice.key()
@@ -541,8 +580,9 @@ async def listen(ws: WebSocket, sid: str):
         if seconds <= 0 or not await worker(
             db.reserve, "listen", min(seconds, 10), 3600
         ):
-            raise ValueError
-        await voice.stream(ws, s, seconds, metered=True)
+            await ws.send_json({"type": "quota"})
+            return
+        await voice.stream(ws, s, seconds, metered=True, profile=profile)
     except Exception as exc:  # noqa: BLE001 - sanitize failures before closing the socket
         if type(exc).__name__ != "WebSocketDisconnect":
             log.warning("listener_closed type=%s", type(exc).__name__)

@@ -8,8 +8,10 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import wave
+from array import array
 
 import httpx
 import websockets
@@ -28,20 +30,101 @@ def key():
     return os.getenv("GNANI_API_KEY", "").strip()
 
 
-def headers():
-    return {
+SAMPLE = "I built a voice assistant using Python and a database."
+PROFILES = {
+    # Speech probability and minimum RMS. Every frame is still forwarded.
+    "standard": ("0.55", "0.004"),
+    "quiet": ("0.47", "0.002"),
+    "noisy": ("0.68", "0.009"),
+}
+TERMS = (
+    "FastAPI",
+    "WebSocket",
+    "WebSockets",
+    "PostgreSQL",
+    "Python",
+    "React",
+    "Next.js",
+    "TypeScript",
+    "JavaScript",
+    "Node.js",
+    "MongoDB",
+    "Redis",
+    "Kafka",
+    "SQL",
+    "Docker",
+    "Kubernetes",
+    "Java",
+    "C++",
+    "REST",
+    "GraphQL",
+    "AudioWorklet",
+    "PCM",
+    "RAG",
+    "STT",
+    "TTS",
+    "LLM",
+    "LangGraph",
+    "Gnani",
+    "Prisma",
+    "Timbre",
+    "VAD",
+    "idempotency",
+    "API",
+    "JSON",
+    "AWS",
+    "gRPC",
+    "PyTorch",
+    "TensorFlow",
+    "NumPy",
+    "CSS",
+    "HTML",
+)
+
+
+def headers(session=None, profile="standard"):
+    threshold, energy = PROFILES[profile]
+    config = {
         "x-api-key-id": key(),
         "model": "prisma-v3.0",
         "language_code": "en-IN",
         "x-sample-rate": "16000",
-        "x-min-silence-ms": "580",
+        "x-vad-threshold": threshold,
+        "x-min-energy-threshold": energy,
+        "x-min-speech-ms": "110" if profile != "noisy" else "170",
+        "x-min-silence-ms": "780",
+        "x-max-speech-s": "18",
+        "x-idle-timeout-sec": "120",
         "format": "transcribe",
+        "topic": "Professional interview about project experience and technical decisions",
     }
+    if session:
+        # Only select known terms. Never send arbitrary text, names or a rubric as headers.
+        material = " ".join(
+            [session.get("role", ""), session.get("prompt", "")]
+            + [
+                c.get("name", "") + " " + c.get("question", "")
+                for c in session.get("criteria", [])
+            ]
+        )
+        terms = [
+            term
+            for term in TERMS
+            if re.search(
+                r"(?<!\w)" + re.escape(term) + r"(?!\w)", material, re.IGNORECASE
+            )
+        ]
+        if terms:
+            config["keyterms"] = json.dumps(terms[:12])
+    return config
 
 
-def connect():
+def connect(session=None, profile="standard"):
     return websockets.connect(
-        STT, additional_headers=headers(), open_timeout=6, close_timeout=1
+        STT,
+        additional_headers=headers(session, profile),
+        open_timeout=7,
+        close_timeout=1,
     )
 
 
@@ -139,13 +222,18 @@ def proof(s, answer):
     return hmac.new(s["seal"].encode(), msg, hashlib.sha256).hexdigest()
 
 
-async def stream(ws: WebSocket, s, seconds, metered=False):
-    async with connect() as upstream:
+async def stream(
+    ws: WebSocket, s, seconds, metered=False, *, profile="standard", check=False
+):
+    stats = {"frames": 0, "peak": 0, "segments": 0, "empty": 0, "gaps": 0}
+    async with connect(s, profile) as upstream:
 
         async def upload():
             # Limit burst size at the transport and bound the total amount sent.
             started = time.monotonic()
             paid = min(10, seconds)
+            next_frame = started
+            previous = started
             for frame in range(int(seconds * 31.25)):
                 chunk = await ws.receive_bytes()
                 if len(chunk) != 1024:
@@ -161,6 +249,19 @@ async def stream(ws: WebSocket, s, seconds, metered=False):
                         await ws.send_json({"type": "unavailable"})
                         break
                     paid += extra
+                # A browser can deliver its initial audio or a network backlog all at once.
+                # Restore real-time cadence at the provider edge without dropping syllables.
+                delay = next_frame - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                stamp = time.monotonic()
+                if frame and stamp - previous > 0.25:
+                    stats["gaps"] += 1
+                previous = stamp
+                next_frame = max(next_frame + 0.032, stamp + 0.030)
+                stats["frames"] += 1
+                if frame % 3 == 0:
+                    stats["peak"] = max(stats["peak"], max(map(abs, array("h", chunk))))
                 await upstream.send(chunk)
 
         async def receive():
@@ -172,15 +273,32 @@ async def stream(ws: WebSocket, s, seconds, metered=False):
                 if kind == "error":
                     raise ValueError("Speech service declined request")
                 if kind in ("speech_start", "processing", "connected"):
-                    await ws.send_json({"type": kind})
+                    if kind == "connected":
+                        config = m.get("config") or {}
+                        if (
+                            int(config.get("sample_rate", 16000)) != 16000
+                            or int(config.get("chunk_size", 512)) != 512
+                        ):
+                            raise ValueError("Unexpected speech configuration")
+                    event = {"type": kind}
+                    if m.get("utterance_id") is not None:
+                        event["utterance_id"] = str(m["utterance_id"])
+                    await ws.send_json(event)
                 if kind == "transcript" and m.get("is_final", True):
-                    phrase = m.get("text", "").strip()
+                    phrase = (m.get("text") or "").strip()
                     ident = m.get("segment_id")
-                    if ident and ident in seen:
+                    if ident is not None and ident in seen:
                         continue
-                    if ident:
+                    if ident is not None:
                         seen.add(ident)
+                    if not phrase:
+                        stats["empty"] += 1
+                        await ws.send_json(
+                            {"type": "empty", "utterance_id": m.get("utterance_id")}
+                        )
+                        continue
                     if phrase:
+                        stats["segments"] += 1
                         transcript = (transcript + " " + phrase).strip()
                         if len(transcript) > 4500:
                             await ws.send_json({"type": "too_long"})
@@ -189,7 +307,8 @@ async def stream(ws: WebSocket, s, seconds, metered=False):
                             {
                                 "type": "transcript",
                                 "text": transcript,
-                                "signature": proof(s, transcript),
+                                "signature": "" if check else proof(s, transcript),
+                                "utterance_id": m.get("utterance_id"),
                                 "ms": m.get("latency"),
                             }
                         )
@@ -205,6 +324,17 @@ async def stream(ws: WebSocket, s, seconds, metered=False):
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            # Audio and transcribed words never enter application logs.
+            logging.getLogger("uvicorn.error").info(
+                "capture kind=%s profile=%s frames=%d peak_pct=%d segments=%d empty=%d gaps=%d",
+                "test" if check else "interview",
+                profile,
+                stats["frames"],
+                round(stats["peak"] * 100 / 32768),
+                stats["segments"],
+                stats["empty"],
+                stats["gaps"],
+            )
 
 
 async def probe():
@@ -235,7 +365,14 @@ async def probe():
                 msg = json.loads(raw)
                 if msg.get("type") == "error":
                     break
-                if msg.get("type") == "transcript" and msg.get("text"):
+                if (
+                    msg.get("type") == "transcript"
+                    and len(
+                        {"database", "stores", "payment", "exactly", "once"}
+                        & set(re.findall(r"[a-z]+", (msg.get("text") or "").lower()))
+                    )
+                    >= 3
+                ):
                     status["prisma"] = "ok"
                     break
     except Exception as exc:  # noqa: BLE001 - a failed probe must not stop maintenance

@@ -248,5 +248,6 @@ def bridge(topic):
 def echo(answer, question):
     a, q = (" ".join(re.findall(r"\w+", t.casefold())) for t in (answer, question))
     return len(a.split()) >= 5 and (
-        a in q or SequenceMatcher(None, a, q).ratio() > 0.89
+        (a in q and len(a) >= 0.8 * len(q))
+        or SequenceMatcher(None, a, q).ratio() > 0.89
     )
