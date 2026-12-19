@@ -65,22 +65,34 @@ export default function Architecture() {
             </div>
           </div>
           <p>
-            The microphone starts only after explicit consent. The browser
-            streams 16 kHz mono PCM in 32 ms frames over a WebSocket. A speech
-            onset stops playback locally. Each new turn cancels stale playback
-            and opens a fresh recognition stream. Timbre sends small audio
-            chunks over SSE. FastAPI relays 16 kHz PCM for scheduled playback. A
-            WAV retry is possible before playback begins.
+            The microphone starts only after explicit consent. Before the timer
+            starts, candidates can check what Prisma transcribes from their mic
+            or run generated speech through the same browser audio path. A check
+            has no answer signature and never enters the interview transcript.
           </p>
           <p>
-            Prisma segments accumulate into a signed draft. A short grace period
-            extends when a sentence sounds unfinished. Resumed speech cancels
-            submission and candidates can choose manual sending. Repeat,
-            clarification and thinking requests leave the evidence unchanged.
-            The server binds the exact text to the session and question with a
-            signature. Browser recognition and typed answers have separate,
-            unverified labels. A verified segment confirms its source only. It
-            cannot prove who spoke or whether they used assistance.
+            The browser streams 16 kHz mono PCM in 32 ms frames over a
+            WebSocket. It can hold up to 2.4 seconds of opening speech while
+            Prisma connects. FastAPI paces those frames and chooses a speech
+            threshold for the selected input profile. The relay logs frame and
+            transcript counts, peak level and gaps without logging audio or
+            words. A speech onset stops playback locally. Each new turn cancels
+            stale playback and opens a fresh recognition stream. Timbre sends
+            small audio chunks over SSE. FastAPI relays 16 kHz PCM for scheduled
+            playback. A WAV retry is possible before playback begins.
+          </p>
+          <p>
+            Prisma segments accumulate into a signed draft. Each active
+            utterance holds submission until its transcript arrives. Missing
+            words or a buffer overflow can require candidate review. A short
+            grace period extends when a sentence sounds unfinished. Resumed
+            speech cancels submission and candidates can choose manual sending.
+            Repeat, clarification and thinking requests leave the evidence
+            unchanged. The server binds the exact text to the session and
+            question with a signature. Browser recognition and typed answers
+            have separate, unverified labels. A verified segment confirms its
+            source only. It cannot prove who spoke or whether they used
+            assistance.
           </p>
         </section>
         <section className="panel">
