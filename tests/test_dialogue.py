@@ -184,6 +184,93 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    def test_project_and_earlier_questions_survive_longer_interviews(self):
+        first = {"topic": 0, "question": PROBE, "answer": ANSWER}
+        turns = [first] + [
+            {
+                "topic": 0,
+                "question": f"Tell me about failure {i}?",
+                "answer": "I verified the ring buffer with a recorded clip. " * 12,
+                "finding": {"quote": "verified the ring buffer"},
+            }
+            for i in range(6)
+        ]
+        turns.append(
+            {
+                "topic": 1,
+                "question": "Anything else?",
+                "answer": "Skip",
+                "skipped": True,
+            }
+        )
+        memory = dialogue.history({"criteria": ROWS, "turns": turns})
+        self.assertEqual(7, len(memory))
+        self.assertEqual(memory[1]["answer"], "verified the ring buffer")
+        state = {**STATE, "memory": memory, "project": "weather assistant"}
+        self.assertEqual("", dialogue.grounded(state, RAW))
+        self.assertEqual(
+            TRANSITION, dialogue.transition(state, {"project": "shopping app"})
+        )
+        self.assertEqual(
+            "", dialogue.project({**state, "project": "invented service"}, RAW)
+        )
+
+    def test_topic_transition_keeps_the_interview_subject(self):
+        state = {
+            **STATE,
+            "answer": "I built a checkout service for retail.",
+            "next_criterion": {"question": "How did you test the service?"},
+        }
+        self.assertEqual(
+            "How did you test your checkout service?",
+            dialogue.transition(state, {"project": "checkout service"}),
+        )
+        self.assertEqual(ROWS[1]["question"], dialogue.bridge(ROWS[1]))
+        self.assertTrue(
+            dialogue.repeated(
+                "How did you test that ring buffer?",
+                ["How would you test your ring buffer?"],
+            )
+        )
+
+    def test_natural_requests_dont_consume_a_technical_response(self):
+        for text, expected in [
+            ("Sorry, I missed the last bit.", "repeat"),
+            ("Could you ask that in simpler terms?", "clarify"),
+            ("Can I get a moment to think?", "think"),
+            ("Wait, let me think for a second.", "think"),
+            ("I missed the last bit of data and added retries.", ""),
+        ]:
+            self.assertEqual(expected, agent.command(text))
+
+    async def test_rephrasing_is_short_safe_and_stays_on_the_question(self):
+        screen = {
+            "prompt": "How did you validate the order service under load?",
+            "criteria": ROWS,
+            "index": 0,
+            "adaptive": True,
+            "followup": True,
+        }
+        fallback = agent.clarification(screen)
+        good = "How did you test the service with many users?"
+        for text in [
+            good,
+            screen["prompt"],
+            "Why did you use Kafka in the service?",
+            "What was your salary?",
+            "Which planet is largest?",
+            None,
+        ]:
+            with patch.object(
+                agent, "model_json", return_value=({"question": text}, "fixture")
+            ):
+                self.assertEqual(
+                    good if text == good else fallback,
+                    await agent.rephrase(screen, "fixture"),
+                )
+        with patch.object(agent, "model_json", side_effect=TimeoutError):
+            self.assertEqual(fallback, await agent.rephrase(screen, "fixture"))
+
     def test_depth_and_time_limits(self):
         state = {
             **STATE,
@@ -380,3 +467,38 @@ class AdaptiveFlow(unittest.TestCase):
             turn = api.get("/api/screens", headers=owner).json()[0]["turns"][0]
             self.assertEqual(repaired["prompt"], turn["question"])
             self.assertNotIn("_deeper", turn["finding"])
+            self.assertNotIn("_project", turn["finding"])
+            current = api.get(url, headers=device).json()
+            self.assertEqual(current["prompt"], PROBE)
+            second = "I calculated the size from the sample rate and latency budget."
+            finding = {
+                **RAW,
+                "level": "supported",
+                "quote": "the sample rate",
+                "project": "",
+                "deeper": "",
+                "anchor": "",
+            }
+            with (
+                patch.object(voice, "key", return_value="fixture"),
+                patch.dict(os.environ, GNANI_API_KEY="fixture"),
+                patch.object(agent, "model_json", return_value=(finding, "fixture")),
+                patch.object(
+                    agent,
+                    "crosscheck",
+                    return_value={"status": "confirmed", "reason": "checked"},
+                ),
+            ):
+                next_turn = api.post(
+                    url + "/reply",
+                    headers=device,
+                    json={
+                        "seq": 1,
+                        "uid": "new-turn-02",
+                        "revision": current["revision"],
+                        "method": "keyboard",
+                        "answer": second,
+                    },
+                ).json()
+            self.assertEqual(next_turn["prompt"], TRANSITION)
+            self.assertEqual(2, next_turn["seq"])

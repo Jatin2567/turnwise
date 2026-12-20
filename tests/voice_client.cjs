@@ -713,3 +713,196 @@ test("a rehearsal starts once after both audio and provider are ready", (t) => {
   voice.pause();
   assert.equal(voice.rehearsedAnswer, undefined);
 });
+
+// A deterministic voiced signal with changing amplitude across syllables.
+function voicedFrame(i, level = 1350) {
+  return Int16Array.from(
+    { length: 512 },
+    (_, j) =>
+      level *
+      (1 + (i % 5) * 0.45) *
+      Math.sin(((i * 512 + j) * 2 * Math.PI * 185) / 16000),
+  ).buffer;
+}
+function openingPlayback(t) {
+  const m = simulateMic(t);
+  const { voice } = m;
+  voice.pause();
+  voice.talking = true;
+  voice.request = new AbortController();
+  voice.listen(0, voice.epoch, 0, 2);
+  const ws = voice.ws;
+  ws.onopen();
+  ws.event("connected");
+  const samples = (frame) => voice.node.port.onmessage({ data: frame });
+  return { ...m, ws, samples };
+}
+test("a desk tap, provider noise and a steady hum cannot stop the opening", (t) => {
+  const { voice, ws, samples, sent, interruptions, events } =
+    openingPlayback(t);
+  const packet = new Int16Array(512);
+  packet[42] = 32000;
+  samples(packet.buffer);
+  for (let i = 0; i < 4; i++) samples(voicedFrame(i));
+  ws.event("speech_start", { utterance_id: "noise" });
+  ws.event("processing", { utterance_id: "noise" });
+  ws.event("empty", { utterance_id: "noise" });
+  ws.event("transcript", { text: "uh", signature: "stray" });
+  for (let i = 0; i < 40; i++) samples(voicedFrame(0));
+  assert.equal(voice.talking, true);
+  assert.equal(voice.request.signal.aborted, false);
+  assert.equal(voice.awaitingSpeech, false);
+  assert.equal(voice.draft, undefined);
+  assert.equal(voice.blocked, false);
+  assert.deepEqual(
+    [interruptions.length, sent.length, events.length],
+    [0, 0, 0],
+  );
+  assert.equal(ws.sent.length, 1);
+});
+test("real speech during the first prompt yields once and keeps the first consonant", (t) => {
+  const { voice, ws, samples, interruptions, sent } = openingPlayback(t);
+  const start = new Int16Array(512).fill(84).buffer;
+  samples(start);
+  for (let i = 0; i < 7; i++) samples(voicedFrame(i));
+  assert.equal(voice.talking, true);
+  samples(voicedFrame(7));
+  assert.equal(voice.request.signal.aborted, true);
+  assert.equal(ws.sent[1], start);
+  assert.equal(ws.sent.length, 10);
+  ws.event("speech_start");
+  ws.event("transcript", {
+    text: "Let me explain how I built it",
+    signature: "complete",
+  });
+  voice.finish();
+  assert.equal(interruptions.length, 1);
+  assert.equal(sent[0].signature, "complete");
+});
+test("let AI finish never auto-interrupts and the button still works", (t) => {
+  const { voice, ws, samples, interruptions } = openingPlayback(t);
+  voice.setLetFinish(true);
+  for (let i = 0; i < 30; i++) samples(voicedFrame(i));
+  assert.equal(voice.talking, true);
+  voice.interrupt();
+  const next = voicedFrame(0, 65);
+  samples(next);
+  assert.equal(ws.sent[1], next);
+  assert.equal(interruptions.length, 1);
+});
+test("an answer overlapping the end of the last word survives", (t) => {
+  const { voice, ws, samples, interruptions } = openingPlayback(t);
+  const starting = voicedFrame(1);
+  samples(starting);
+  voice.talking = false;
+  samples(voicedFrame(2));
+  assert.equal(ws.sent[1], starting);
+  assert.equal(ws.sent.length, 3);
+  assert.equal(interruptions.length, 0);
+});
+test("background energy during later questions never cuts playback on its own", (t) => {
+  const { voice, socket, frame, interruptions } = simulateMic(t);
+  voice.talking = true;
+  socket.event("connected");
+  for (let i = 0; i < 35; i++) frame(2450);
+  assert.equal(voice.talking, true);
+  for (let i = 0; i < 7; i++)
+    voice.node.port.onmessage({ data: voicedFrame(i) });
+  assert.equal(interruptions.length, 1);
+});
+test("silence already spent on STT counts, slower speakers get more time", () => {
+  const line = "We saved the order and the key together.";
+  assert.equal(api.submissionDelay(line, 850, 0), 1650);
+  assert.equal(api.submissionDelay(line, 850, 2400), 2200);
+  assert.equal(api.submissionDelay(line, 5000, 0), 950);
+  assert.equal(
+    api.submissionDelay("I added a transaction because", 800, 0),
+    2700,
+  );
+  assert.equal(api.submissionDelay("That's my answer", 900, 0), 550);
+  assert.equal(api.submissionDelay("Repeat", 800, 0), 250);
+});
+test("a greeting does not restart the spoken prompt", async (t) => {
+  const { voice } = simulateMic(t);
+  let opened = 0;
+  voice.listen = () => opened++;
+  await voice.ask("What did you build?", 0, "ready", 1);
+  assert.equal(voice.talking, false);
+  assert.equal(opened, 1);
+});
+test("browser fallback ignores a noise onset before a real interruption", (t) => {
+  const { voice, interruptions, sent } = session();
+  let r;
+  window.SpeechRecognition = class {
+    start() {
+      r = this;
+    }
+    abort() {}
+  };
+  t.after(() => {
+    voice.pause();
+    delete window.SpeechRecognition;
+  });
+  voice.talking = true;
+  voice.question = "What did you build?";
+  voice.browser(voice.epoch);
+  r.onspeechstart();
+  const part = (transcript) =>
+    Object.assign([{ transcript }], { isFinal: true });
+  r.onresult({ results: [part("okay")] });
+  assert.equal(voice.talking, true);
+  r.onresult({ results: [part("okay"), part("I built a checkout service")] });
+  voice.finish();
+  assert.equal(interruptions.length, 1);
+  assert.equal(sent[0].answer, "I built a checkout service");
+});
+
+test("a long question renews its timeout as each audio chunk arrives", async (t) => {
+  const { voice } = session();
+  const previous = {
+    fetch: global.fetch,
+    setTimeout: global.setTimeout,
+    clearTimeout: global.clearTimeout,
+  };
+  voice.useGnani = true;
+  voice.listen = () => {};
+  voice.ctx = {
+    currentTime: 0,
+    createBuffer() {
+      return { duration: 1, getChannelData: () => new Float32Array(1) };
+    },
+    createBufferSource() {
+      return { start() {}, connect() {}, stop() {} };
+    },
+  };
+  let ticks = 0,
+    cleared = 0,
+    count = 0;
+  t.after(() => {
+    Object.assign(global, previous);
+    voice.pause();
+  });
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    body: {
+      getReader: () => ({
+        read: async () =>
+          ++count <= 3
+            ? { value: Uint8Array.from([1, 2]), done: false }
+            : { done: true },
+      }),
+    },
+  });
+  global.setTimeout = (fn, ms) => {
+    assert.equal(ms, 12000);
+    return ++ticks;
+  };
+  global.clearTimeout = (timer) => {
+    if (timer) cleared++;
+  };
+  await voice.ask("How did the recording system work?", 0);
+  assert.equal(ticks, 4);
+  assert.equal(cleared, 4);
+  assert.equal(voice.request.signal.aborted, false);
+});
