@@ -477,7 +477,15 @@ export default function Workspace() {
             <h1>Build an interview</h1>
             <p className="lead">
               Describe the role. Turnwise plans the questions and follows up on
-              what each candidate says.
+              what each candidate says.{" "}
+              <a
+                href="/interview/?demo=1"
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ color: "var(--accent)", fontWeight: 600 }}
+              >
+                Hear a sample interview
+              </a>
             </p>
             <div className="columns">
               <section className="panel setup">
