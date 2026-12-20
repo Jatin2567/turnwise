@@ -405,7 +405,10 @@ async def reply(sid: str, item: Reply, tasks: BackgroundTasks, device=workspace_
     cmd = agent.command(item.answer)
     if cmd:
         if cmd == "clarify" and not s.get("base_prompt"):
-            rephrased = agent.clarification(s)
+            key = voice.key() if s.get("adaptive") else ""
+            if key and not await worker(db.reserve, "model", 1, 180):
+                key = ""
+            rephrased = await agent.rephrase(s, key)
             s["base_prompt"] = s["prompt"]
             s["prompt"] = rephrased
             await worker(db.save, s)
@@ -427,17 +430,11 @@ async def reply(sid: str, item: Reply, tasks: BackgroundTasks, device=workspace_
         "question": s["prompt"],
         "answer": item.answer,
         "prior": s["turns"][-1]["answer"] if s["followup"] else "",
+        "project": s.get("project", ""),
         "memory": [
-            {
-                "topic": s["criteria"][t["topic"]]["name"],
-                "question": t["question"],
-                "answer": t["answer"][:550],
-            }
-            for t in (
-                s["turns"] if len(s["turns"]) <= 5 else s["turns"][:1] + s["turns"][-4:]
-            )
-            if not agent.CONTROL.search(t["answer"])
-            and not dialogue.unsafe(t["answer"])
+            row
+            for row in dialogue.history(s)
+            if not agent.CONTROL.search(row["answer"])
         ],
         "seconds": remaining,
         "left": len(s["criteria"]) - idx - 1,
@@ -464,6 +461,8 @@ async def reply(sid: str, item: Reply, tasks: BackgroundTasks, device=workspace_
         "requires_check": result["finding"]["level"] != "unreviewed",
         "route": result["reasoning"],
     }
+    if result["finding"].get("_project"):
+        s["project"] = result["finding"]["_project"]
     s.pop("base_prompt", None)
     s["turns"].append(t)
     if result["action"] == "probe" and s["deadline"] - now() >= 20 + 30 * state["left"]:
