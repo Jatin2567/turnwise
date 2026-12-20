@@ -1,0 +1,130 @@
+WEBVTT
+
+00:00:00.140 --> 00:00:08.951
+Can a second click create a second order? That's the problem in this backend
+interview. With Turnwise, a hiring manager can trace a technical finding all the
+
+00:00:08.951 --> 00:00:11.098
+way back to the words that support it.
+
+00:00:11.538 --> 00:00:21.356
+Here's the recruiter workspace. Choose the role, experience level and time
+limit. Add a job description or a technical focus. Preview the plan, then edit the
+
+00:00:21.356 --> 00:00:25.509
+questions and the criteria before sharing a single-use invitation.
+
+00:00:25.949 --> 00:00:34.648
+For this example, we want to know whether the engineer prevented duplicate
+orders, and how they tested the fix. Naming a request key is a start. The
+
+00:00:34.648 --> 00:00:38.021
+interesting question is what happens if two workers race.
+
+00:00:38.461 --> 00:00:47.519
+Candidates see the AI disclosure and consent before using the microphone.
+They can check what the system hears, choose a quieter input profile, or type.
+
+00:00:47.519 --> 00:00:51.118
+Testing the microphone leaves the interview clock untouched.
+
+00:00:51.558 --> 00:01:00.653
+Now listen to a replay of a live Turnwise session. The candidate uses generated
+voice clips. The questions and findings come from the deployed interview. The
+
+00:01:00.653 --> 00:01:04.150
+questions are voiced again with the same Gnani speech model.
+
+00:01:04.550 --> 00:01:12.150
+Interviewer: Hi, I'm your AI interviewer. Tell me about a service you built that had to handle duplicate requests. What did you personally implement?
+
+00:01:12.870 --> 00:01:16.050
+Candidate: I worked on the checkout service for a small online shop.
+
+00:01:16.840 --> 00:01:20.250
+Candidate: A slow response made the browser send the same order twice.
+
+00:01:22.320 --> 00:01:27.060
+Candidate: I added a request key to our order service so the second attempt could find the first order.
+
+00:01:31.832 --> 00:01:37.352
+Interviewer: How did you ensure the request key lookup and order creation were atomic to avoid race conditions?
+
+00:01:38.072 --> 00:01:41.962
+Candidate: I stored the request key and the order in the same database transaction.
+
+00:01:42.632 --> 00:01:45.712
+Candidate: I added a unique constraint on the key for each customer.
+
+00:01:47.792 --> 00:01:50.722
+Candidate: If two workers raced, only one could commit.
+
+00:01:51.422 --> 00:01:54.832
+Candidate: The other worker caught the conflict and returned the existing order.
+
+00:01:59.398 --> 00:02:02.438
+Interviewer: How did you prove your checkout service was safe to release?
+
+00:02:03.158 --> 00:02:07.178
+Candidate: I wrote a test that sent fifty requests at the same time with the same key.
+
+00:02:07.848 --> 00:02:10.008
+Candidate: I checked the database after each run.
+
+00:02:12.108 --> 00:02:17.008
+Candidate: There was exactly one order, and all fifty responses returned the same order number.
+
+00:02:17.678 --> 00:02:20.398
+Candidate: I ran the test a hundred times before release.
+
+00:02:23.204 --> 00:02:32.234
+Notice how the interviewer stayed with the request key. The first answer left a
+gap. The model proposed a follow up grounded in the transcript, and the time
+
+00:02:32.234 --> 00:02:36.371
+budget allowed it. The next question moved to testing the same service.
+
+00:02:36.811 --> 00:02:46.808
+During a voice interview, sustained speech interrupts playback. A short buffer
+keeps the start of the answer. Candidates can also ask for a rephrase, or refresh
+
+00:02:46.808 --> 00:02:50.832
+to resume the saved question. Unsaved speech has to be repeated.
+
+00:02:51.272 --> 00:03:00.536
+Here are the findings from that session. The first answer was partial. The
+second explained the unique constraint. The third described a test with fifty
+
+00:03:00.536 --> 00:03:06.794
+simultaneous requests. Each finding links to an exact quote, and a separate
+check reviews the evidence.
+
+00:03:07.234 --> 00:03:17.496
+A recruiter can revisit, advance, or reject with a reason. In this rehearsal, the
+next question started about five seconds after speech ended. That includes the
+
+00:03:17.496 --> 00:03:23.950
+pause, a saved state check, and sample loading. The report separates
+processing time from that total.
+
+00:03:24.390 --> 00:03:33.828
+The browser streams audio to FastAPI. Gnani handles recognition and speech.
+LangGraph controls the interview, Groq evaluates the answer, and PostgreSQL
+
+00:03:33.828 --> 00:03:35.527
+stores each committed turn.
+
+00:03:35.967 --> 00:03:45.138
+The demo uses one service. Ten thousand simultaneous interviews would
+require separate voice gateways, bounded queues, and provider capacity tests.
+
+00:03:45.138 --> 00:03:49.284
+The architecture page shows the assumptions and the failure cases.
+
+00:03:49.724 --> 00:03:57.407
+Open Turnwise to try your own interview. Or choose the sample on the home
+page to follow a new run from the opening question through the evidence
+
+00:03:57.407 --> 00:03:57.727
+check.
+
