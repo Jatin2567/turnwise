@@ -74,6 +74,95 @@ export class PreRoll {
   }
 }
 
+// Only used while the interviewer is speaking. At 16 kHz each packet is
+// 32 ms. Preserve the onset, including softer consonants, while deciding
+// whether to yield the floor. Outside playback every frame goes to STT.
+export class PlaybackGuard {
+  private recent: { frame: ArrayBuffer; level: number; at: number }[] = [];
+  constructor(
+    private profile: Profile,
+    private opening: boolean,
+  ) {}
+
+  private voiced(pcm: Int16Array, rms: number) {
+    if (rms < { quiet: 210, standard: 360, noisy: 780 }[this.profile])
+      return false;
+    // Reject DC, short impulses and broadband clicks. Look for periodic
+    // energy over a broad voice pitch range, without assuming a fixed pitch.
+    let mean = 0;
+    for (const x of pcm) mean += x;
+    mean /= pcm.length;
+    if (rms * rms - mean * mean < rms * rms * 0.5) return false;
+    for (let lag = 36; lag <= 240; lag += 2) {
+      let a = 0,
+        b = 0,
+        cross = 0;
+      for (let j = lag; j < pcm.length; j += 2) {
+        const x = pcm[j] - mean,
+          y = pcm[j - lag] - mean;
+        a += x * x;
+        b += y * y;
+        cross += x * y;
+      }
+      if (a && b && cross > 0.52 * Math.sqrt(a * b)) return true;
+    }
+    return false;
+  }
+
+  push(frame: ArrayBuffer, rms: number, now: number) {
+    const level = this.voiced(new Int16Array(frame), rms) ? rms : 0;
+    const window = this.recent;
+    if (window.length && now - window[window.length - 1].at > 180) this.clear();
+    window.push({ frame, level, at: now });
+    if (window.length > 14) window.shift();
+    if (!level) return null;
+    const voiced = window
+      .slice(this.opening ? -12 : -10)
+      .filter((x) => x.level);
+    if (voiced.length < (this.opening ? 8 : 6)) return null;
+    const levels = voiced.map((x) => x.level);
+    // Steady fan hum can be periodic too. Speech varies across syllables.
+    const tail = levels.slice(-4);
+    if (
+      Math.max(...levels) < 1.27 * Math.min(...levels) ||
+      Math.max(...tail) < 1.12 * Math.min(...tail)
+    )
+      return null;
+    return voiced[0].at;
+  }
+
+  drain(send: (frame: ArrayBuffer) => void, interrupted: boolean) {
+    // A speaker may start just before the last syllable of the question.
+    const tail = interrupted ? this.recent : this.recent.slice(-6);
+    if (interrupted || tail.some((x) => x.level)) {
+      for (const x of tail) send(x.frame);
+    }
+    this.clear();
+  }
+  clear() {
+    this.recent.length = 0;
+  }
+}
+
+// Credit silence already spent waiting for the provider. Keep time to
+// continue after a late caption, and learn a speaker's longer pauses.
+export function submissionDelay(
+  text: string,
+  silence: number,
+  observedPause: number,
+) {
+  const base = graceMs(text);
+  if (base === 250) return base;
+  if (
+    /\b(that'?s (?:all|it|my answer)|that is all|i(?:'m| am) done|end of (?:my )?answer)[.!? ]*$/i.test(
+      text,
+    )
+  )
+    return 550;
+  const target = Math.max(base, Math.min(3900, observedPause + 650));
+  return Math.max(base >= 3500 ? 1650 : 950, target - Math.max(0, silence));
+}
+
 export class Duplex {
   private ctx?: AudioContext;
   private sample?: AudioBufferSourceNode;
@@ -118,6 +207,14 @@ export class Duplex {
   private waitingSince = 0;
   private endMark = 0;
   private blocked = false;
+  private letFinish = false;
+  private pauseLength = 0;
+  private question = "";
+  private playbackGuard?: PlaybackGuard;
+  setLetFinish(enabled: boolean) {
+    this.letFinish = enabled;
+    this.playbackGuard?.clear();
+  }
   constructor(
     private room: string,
     private device: string,
@@ -326,6 +423,7 @@ export class Duplex {
   }
   pause() {
     this.epoch++;
+    this.playbackGuard = undefined;
     this.readyToAnswer = false;
     if (this.rehearsedAnswer) {
       this.rehearsedAnswer.disconnect();
@@ -361,8 +459,13 @@ export class Duplex {
     clearTimeout(this.timer);
     if (!this.draft || this.blocked || this.awaitingSpeech) return;
     this.cb.status(this.hold ? "Ready to send" : "Listening");
-    if (!this.hold)
-      this.timer = setTimeout(() => this.finish(), graceMs(this.draft.answer));
+    if (!this.hold) {
+      const elapsed = this.lastSpeech ? performance.now() - this.lastSpeech : 0;
+      this.timer = setTimeout(
+        () => this.finish(),
+        submissionDelay(this.draft.answer, elapsed, this.pauseLength),
+      );
+    }
   }
   finish() {
     if (!this.draft) return;
@@ -395,7 +498,7 @@ export class Duplex {
     this.schedule();
   }
   private onset() {
-    this.interrupt();
+    if (this.talking) return;
     this.awaitingSpeech = true;
     this.waitingSince = performance.now();
     clearTimeout(this.timer);
@@ -413,12 +516,40 @@ export class Duplex {
     r.interimResults = true;
     const prefix = this.draft?.answer || "";
     let finalLine = "";
+    let ignored = 0;
     r.onspeechstart = () => {
       if (this.epoch === epoch) this.onset();
     };
     r.onresult = (e: any) => {
       if (epoch !== this.epoch || this.recognizer !== r) return;
-      const results = Array.from(e.results as ArrayLike<any>);
+      const all = Array.from(e.results as ArrayLike<any>);
+      if (this.talking) {
+        // Browser fallback has no PCM gate. Wait for actual words, and
+        // discard backchannels and recognizer pickup of the question.
+        const words = all
+          .slice(ignored)
+          .map((x) => x[0].transcript)
+          .join(" ")
+          .toLowerCase()
+          .replace(/[^\w' ]/g, "")
+          .trim();
+        const echo = this.question
+          .toLowerCase()
+          .replace(/[^\w' ]/g, "")
+          .includes(words);
+        if (
+          this.letFinish ||
+          echo ||
+          /^(uh|um|hmm|yes|yeah|ok|okay|hello|hi|right)$/.test(words) ||
+          (words.split(/\s+/).length < 2 &&
+            !/^(repeat|skip|stop|wait|clarify)$/.test(words))
+        ) {
+          while (ignored < all.length && all[ignored].isFinal) ignored++;
+          return;
+        }
+        this.interrupt();
+      }
+      const results = all.slice(ignored);
       const join = (final: boolean) =>
         results
           .filter((x) => !!x.isFinal === final)
@@ -489,11 +620,11 @@ export class Duplex {
     const current = () => this.epoch === epoch && this.ws === socket;
     const queue = new PreRoll();
     const threshold = { standard: 195, quiet: 115, noisy: 480 }[profile];
+    const guard = (this.playbackGuard = new PlaybackGuard(profile, seq === 0));
     const missing =
       "Some audio was lost. Check your caption before sending, or retry this answer.";
     let failed = false,
       loud = 0,
-      first = 0,
       frames = 0,
       quietSince = performance.now(),
       warned = false;
@@ -526,6 +657,10 @@ export class Duplex {
       }
       socket.send(frame);
     };
+    const forward = (frame: ArrayBuffer, rms = 55) => {
+      if (this.providerReady) write(frame);
+      else queue.push(frame, rms);
+    };
     if (this.node)
       this.node.port.onmessage = ({ data }) => {
         if (!current()) return;
@@ -536,18 +671,30 @@ export class Duplex {
           now = performance.now();
         if (++frames % 3 === 0)
           this.cb.level(Math.min(1, Math.sqrt(rms / 4700)));
-        if (!this.providerReady) queue.push(data, rms);
-        else write(data);
+        if (this.talking) {
+          if (this.letFinish) return;
+          const first = guard.push(data, rms, now);
+          if (first === null) return;
+          this.interrupt(first);
+          guard.drain(forward, true);
+          this.lastSpeech = localEnd = quietSince = now;
+          detectedSound = true;
+          return;
+        }
+        guard.drain(forward, false);
+        forward(data, rms);
         if (rms > threshold) {
-          if (loud++ === 0) first = now;
-          if (loud >= 3) {
+          if (++loud >= 3) {
+            if (loud === 3 && this.draft && localEnd && now - localEnd > 700) {
+              this.pauseLength = Math.max(
+                this.pauseLength * 0.85,
+                Math.min(3250, now - localEnd),
+              );
+            }
             quietSince = now;
             if (!this.talking) detectedSound = true;
             this.lastSpeech = now;
             localEnd = now;
-            // Local energy can be noise. Only cut off TTS for a sustained,
-            // louder signal or a confirmed provider speech_start.
-            if (rms > Math.max(850, threshold * 3)) this.interrupt(first);
             if (
               this.draft &&
               !this.awaitingSpeech &&
@@ -624,7 +771,20 @@ export class Duplex {
         this.playAnswer();
         if (!check) void this.startPreview(current);
       }
-      if (event.type === "preview" && !check && !this.talking) {
+      // No answer audio has been released during protected playback.
+      // A stray provider event must not cancel speech or leave a pending turn.
+      if (
+        this.talking &&
+        [
+          "speech_start",
+          "processing",
+          "preview",
+          "empty",
+          "transcript",
+        ].includes(event.type)
+      )
+        return;
+      if (event.type === "preview" && !check) {
         // Unconfirmed words are display-only. Never sign or submit them.
         this.cb.preview?.(event.text);
       }
@@ -750,7 +910,8 @@ export class Duplex {
       previousEnd = repair ? 0 : this.endMark;
     this.lastSpeech = 0;
     this.endMark = 0;
-    this.talking = repair !== "think" && repair !== "echo";
+    this.question = prompt;
+    this.talking = !["think", "echo", "ready"].includes(repair);
     this.cb.status(
       this.talking
         ? "Preparing audio"
@@ -802,7 +963,9 @@ export class Duplex {
     };
     if (this.useGnani) {
       const controller = (this.request = new AbortController());
-      const timeout = setTimeout(() => controller.abort(), 12000);
+      // Limit inactivity, not the length of a healthy streamed question.
+      const idle = () => setTimeout(() => controller.abort(), 12000);
+      let timeout = idle();
       try {
         const res = await fetch(
           "/api/room/" +
@@ -835,6 +998,8 @@ export class Duplex {
           const { value, done: ended } = await reader.read();
           if (!current()) return;
           if (ended) break;
+          clearTimeout(timeout);
+          timeout = idle();
           const bytes =
             tail === undefined ? value : new Uint8Array([tail, ...value]);
           tail = bytes.length % 2 ? bytes[bytes.length - 1] : undefined;

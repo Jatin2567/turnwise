@@ -117,6 +117,8 @@ export default function Rehearsal() {
       let clip = "";
       let chunks: Float32Array[] = [];
       let pending = false;
+      let playback_ms: number | null = null;
+      let response_ms: number | null = null;
       async function ask(next: Room) {
         if (!active) return;
         setRoom(next);
@@ -169,6 +171,8 @@ export default function Rehearsal() {
         try {
           const next = await request<Room>(path + "/reply", device, {
             ...answer,
+            playback_ms,
+            response_ms,
             uid: crypto.randomUUID(),
             seq: current.seq,
             revision: current.revision,
@@ -199,7 +203,10 @@ export default function Rehearsal() {
           },
           lost: () => fail(Error("Speech connection closed.")),
           level() {},
-          playback() {},
+          playback(ms, response) {
+            playback_ms = ms;
+            response_ms = response;
+          },
           interrupt() {},
         },
         {
@@ -313,6 +320,16 @@ export default function Rehearsal() {
                     <blockquote>{turn.finding.quote}</blockquote>
                   )}
                   <p>{turn.finding.note}</p>
+                  <p className="quiet">
+                    Agent processing {turn.agent_ms} ms
+                    {turn.response_ms != null && (
+                      <>
+                        {" "}
+                        · Previous answer to this question’s audio{" "}
+                        {(turn.response_ms / 1000).toFixed(1)} s
+                      </>
+                    )}
+                  </p>
                 </>
               )}
               {recordings[i] && (
@@ -328,7 +345,8 @@ export default function Rehearsal() {
         })}
         <p className="quiet">
           A rehearsal uses fixed responses for each topic. Use a personal
-          invitation to answer in your own words.
+          invitation to answer in your own words. Response time includes the
+          rehearsal’s saved-state check and sample loading.
         </p>
       </main>
     </>

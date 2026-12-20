@@ -73,6 +73,7 @@ function Candidate() {
     [savingCaption, setSavingCaption] = useState(""),
     [voicePending, setVoicePending] = useState(false),
     [manual, setManual] = useState(false),
+    [letFinish, setLetFinish] = useState(false),
     [level, setLevel] = useState(0),
     [checking, setChecking] = useState(false),
     [testResult, setTestResult] = useState("");
@@ -378,6 +379,7 @@ function Candidate() {
       },
       { input, profile, devices: setDevices },
     ));
+    d.setLetFinish(letFinish);
     let canceled = false;
     let cancel!: () => void;
     const canceledOpen = new Promise<false>((resolve) => {
@@ -627,6 +629,21 @@ function Candidate() {
                 I understand this is AI and consent to transcript storage,
                 evaluation and audio processing if I use voice.
               </label>
+              {spoken && consent && (
+                <label className="check">
+                  <input
+                    name="finishBeforeListening"
+                    type="checkbox"
+                    checked={letFinish}
+                    disabled={busy}
+                    onChange={(e) => setLetFinish(e.target.checked)}
+                  />
+                  <span>
+                    Let AI finish each question. In a noisy room, use the
+                    Interrupt button to speak early.
+                  </span>
+                </label>
+              )}
               {spoken && consent && info.gnani && (
                 <div className="mic-check">
                   <div className="row between">
@@ -734,7 +751,7 @@ function Candidate() {
                 {spoken
                   ? manual
                     ? "Send when ready · A pause will not submit your answer"
-                    : "Keep speaking to add more. I’ll wait at least 2.5 seconds after each caption. Say “repeat”, “clarify” or “skip”."
+                    : "Pause to send your answer. Keep talking to add more, or say “repeat”, “clarify” or “skip”."
                   : "Type your answer below"}
               </small>
               {permissionNotice}
@@ -748,6 +765,21 @@ function Candidate() {
                         <meter id="live-level" min={0} max={1} value={level} />
                       </label>
                     )}
+                    <label
+                      className="manual"
+                      title="Only the Interrupt button stops playback while a question is being read"
+                    >
+                      <input
+                        type="checkbox"
+                        name="finishQuestions"
+                        checked={letFinish}
+                        onChange={(e) => {
+                          setLetFinish(e.target.checked);
+                          audio.current?.setLetFinish(e.target.checked);
+                        }}
+                      />
+                      Let AI finish
+                    </label>
                     <label className="manual">
                       <input
                         type="checkbox"
@@ -914,12 +946,13 @@ function Candidate() {
                     Repeat
                   </button>
                 )}
-                {spoken && status === "Speaking" && (
-                  <button onClick={() => audio.current?.interrupt()}>
-                    <CirclePause />
-                    Interrupt
-                  </button>
-                )}
+                {spoken &&
+                  (status === "Speaking" || status === "Preparing audio") && (
+                    <button onClick={() => audio.current?.interrupt()}>
+                      <CirclePause />
+                      Interrupt
+                    </button>
+                  )}
                 <button
                   disabled={busy || voicePending}
                   aria-busy={voicePending}
