@@ -77,8 +77,10 @@ export default function Architecture() {
             those frames. The input profile adjusts local interruption
             sensitivity. Browser noise suppression and automatic gain control
             stay enabled. The relay logs frame and transcript counts, peak level
-            and gaps without logging audio or words. A speech onset stops
-            playback locally. Each new turn cancels stale playback and opens a
+            and gaps without logging audio or words. During playback, the
+            browser holds up to 448 ms of input. It checks for sustained,
+            varying voiced sound before interrupting and forwards the buffered
+            onset. The Interrupt button works immediately. Each new turn opens a
             fresh recognition stream. Timbre sends small audio chunks over SSE.
             FastAPI relays 16 kHz PCM for scheduled playback. A WAV retry is
             possible before playback begins.
@@ -87,14 +89,16 @@ export default function Architecture() {
             Prisma segments accumulate into a signed draft. Each active
             utterance holds submission until its transcript arrives. Missing
             words or a buffer overflow can require candidate review. A 600 ms
-            pause or 20 seconds of speech closes a segment. Ordinary answers
-            wait another 2.5 to 3.5 seconds after transcription. Resumed speech
-            cancels submission and candidates can choose manual sending. Repeat,
-            clarification and thinking requests leave the evidence unchanged.
-            The server binds the exact text to the session and question with a
-            signature. Browser recognition and typed answers have separate,
-            unverified labels. A verified segment confirms its source only. It
-            cannot prove who spoke or whether they used assistance.
+            pause or 20 seconds of speech closes a segment. The client counts
+            silence spent waiting for transcription toward a 2.5 to 3.5 second
+            thinking pause and allows longer pauses for slower speakers. Resumed
+            speech cancels submission and candidates can choose manual sending.
+            Repeat, clarification and thinking requests leave the evidence
+            unchanged. The server binds the exact text to the session and
+            question with a signature. Browser recognition and typed answers
+            have separate, unverified labels. A verified segment confirms its
+            source only. It cannot prove who spoke or whether they used
+            assistance.
           </p>
         </section>
         <section className="panel">
@@ -126,9 +130,11 @@ export default function Architecture() {
             follow-up must reuse a meaningful word from the current answer. When
             the skill changes, the server keeps the planned question. It can
             replace “that project” with a verified project phrase from the first
-            answer. Simple checks reject repeats, certain personal requests and
-            unexpected tools. These checks cannot guarantee relevance, so the
-            recruiter can inspect the exact exchange.
+            answer. Earlier topics retain short verbatim excerpts. A request for
+            simpler wording can trigger a separate, checked rephrasing of the
+            same question. Simple checks reject repeats, certain personal
+            requests and unexpected tools. These checks cannot guarantee
+            relevance, so the recruiter can inspect the exact exchange.
           </p>
           <p>
             The server chooses whether to probe or move on. An incomplete answer
